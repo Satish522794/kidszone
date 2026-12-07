@@ -1,0 +1,718 @@
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  useCallback,
+  useRef,
+} from 'react';
+import {
+  AccountUser,
+  CartItem,
+  CartSummary,
+  Order,
+  Product,
+  PublicGatewayConfig,
+  SavedAddress,
+  SupportChatMessage,
+} from '../types';
+import { PRODUCTS as INITIAL_PRODUCTS } from '../data/catalog';
+import {
+  syncFacebookPixel,
+  trackPixelEvent,
+  trackPixelPageView,
+} from '../lib/facebookPixel';
+
+interface StoreContextValue {
+  route: string;
+  navigate: (to: string) => void;
+  products: Product[];
+  getProductDetail: (productId: string) => Promise<Product | null>;
+  cart: CartSummary;
+  addToCart: (product: Product, size: string, qty?: number, color?: string, openDrawer?: boolean) => void;
+  updateCartQty: (itemId: string, delta: number) => void;
+  removeFromCart: (itemId: string) => void;
+  clearCart: () => void;
+  cartDrawerOpen: boolean;
+  setCartDrawerOpen: (open: boolean) => void;
+  menuDrawerOpen: boolean;
+  setMenuDrawerOpen: (open: boolean) => void;
+  searchOpen: boolean;
+  setSearchOpen: (open: boolean) => void;
+  wishlist: Product[];
+  isWishlisted: (productId: string) => boolean;
+  toggleWishlist: (product: Product) => void;
+  toastMessage: string | null;
+  showToast: (msg: string) => void;
+  savedAddress: SavedAddress | null;
+  saveAddress: (addr: SavedAddress) => void;
+  clearSavedAddress: () => void;
+  user: AccountUser | null;
+  loginUser: (mobile: string, password: string) => boolean;
+  registerUser: (name: string, mobile: string, email?: string, password?: string) => boolean;
+  logoutUser: () => void;
+  orders: Order[];
+  upsertOrder: (order: Order) => void;
+  fetchOrdersByMobile: (mobile: string) => Promise<Order[]>;
+  gatewayConfig: PublicGatewayConfig;
+  wsConnected: boolean;
+  subscribeOrderRef: (orderRef: string) => void;
+  subscribeChatPhone: (phone: string) => void;
+  liveChatReplies: SupportChatMessage[];
+  adminToken: string | null;
+  adminEmail: string | null;
+  setAdminSession: (token: string | null, email: string | null) => void;
+  lastAdminEventTick: number;
+}
+
+const StoreContext = createContext<StoreContextValue | null>(null);
+
+function computeCartSummary(rawItems: CartItem[]): CartSummary {
+  const totalQty = rawItems.reduce((sum, i) => sum + i.qty, 0);
+  const freeQty = Math.floor(totalQty / 4);
+  const subtotal = rawItems.reduce((sum, i) => sum + i.price * i.qty, 0);
+
+  const units: { id: string; price: number }[] = [];
+  rawItems.forEach((item) => {
+    for (let k = 0; k < item.qty; k++) {
+      units.push({ id: item.id, price: item.price });
+    }
+  });
+  units.sort((a, b) => a.price - b.price);
+
+  const freeByItem: Record<string, { freeCount: number; saved: number }> = {};
+  let discount = 0;
+  for (let i = 0; i < freeQty; i++) {
+    const u = units[i];
+    if (!u) break;
+    discount += u.price;
+    if (!freeByItem[u.id]) freeByItem[u.id] = { freeCount: 0, saved: 0 };
+    freeByItem[u.id].freeCount += 1;
+    freeByItem[u.id].saved += u.price;
+  }
+
+  const items = rawItems.map((item) => {
+    const f = freeByItem[item.id] || { freeCount: 0, saved: 0 };
+    return {
+      ...item,
+      freeQty: f.freeCount,
+      discount: f.saved,
+      lineTotal: item.price * item.qty - f.saved,
+    };
+  });
+
+  const rem = totalQty % 4;
+  const offerRemaining = rem === 0 ? 4 : 4 - rem;
+
+  return {
+    items,
+    totalQty,
+    subtotal,
+    discount,
+    grandTotal: Math.max(0, subtotal - discount),
+    freeQty,
+    offerRemaining,
+  };
+}
+
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [route, setRoute] = useState<string>(() => window.location.pathname + window.location.search);
+  const [rawCart, setRawCart] = useState<CartItem[]>(() => readStorage<CartItem[]>('kz_cart_v1', []));
+  const [wishlist, setWishlist] = useState<Product[]>(() => readStorage<Product[]>('kz_wish_v1', []));
+  const [savedAddress, setSavedAddress] = useState<SavedAddress | null>(() =>
+    readStorage<SavedAddress | null>('address', null)
+  );
+  const [user, setUser] = useState<AccountUser | null>(() => readStorage<AccountUser | null>('kz_user_v1', null));
+  const [orders, setOrders] = useState<Order[]>(() => readStorage<Order[]>('kz_orders_v1', []));
+  const [products, setProducts] = useState<Product[]>(() => INITIAL_PRODUCTS.filter((p) => !p.hidden));
+
+  const [gatewayConfig, setGatewayConfig] = useState<PublicGatewayConfig>({
+    activeGateway: 'smbupi',
+    smbupiEnabled: true,
+    smbupiConfigured: false,
+    cashfreeEnabled: true,
+    cashfreeConfigured: false,
+    cashfreeEnv: 'production',
+    facebookPixelEnabled: false,
+    facebookPixelId: '',
+  });
+  const [wsConnected, setWsConnected] = useState(false);
+  const [liveChatReplies, setLiveChatReplies] = useState<SupportChatMessage[]>([]);
+
+  // Admin auth token held strictly in memory (never localStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [lastAdminEventTick, setLastAdminEventTick] = useState(0);
+
+  const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
+  const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const subscribedOrdersRef = useRef<Set<string>>(new Set());
+  const subscribedPhonesRef = useRef<Set<string>>(new Set());
+  const productDetailCacheRef = useRef<Map<string, Product>>(new Map());
+  const productDetailPendingRef = useRef<Map<string, Promise<Product | null>>>(new Map());
+  const productsSigRef = useRef<string>('');
+
+  useEffect(() => {
+    const onPop = () => {
+      setRoute(window.location.pathname + window.location.search);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    const pathname = route.split('?')[0];
+    const titles: Record<string, string> = {
+      '/': 'KidsZoon — Kids Clothing & Co-ord Sets',
+      '/category': 'Shop all — KidsZoon',
+      '/cart': 'Your Cart — KidsZoon',
+      '/address': 'Checkout — KidsZoon',
+      '/wishlist': 'Wishlist — KidsZoon',
+      '/account': 'Account — KidsZoon',
+      '/account/login': 'Login — KidsZoon',
+      '/account/register': 'Create Account — KidsZoon',
+      '/account/orders': 'Your Orders — KidsZoon',
+      '/help': 'Help — KidsZoon',
+      '/admin': 'Admin Panel — KidsZoon',
+    };
+    if (titles[pathname]) {
+      document.title = titles[pathname];
+    } else if (pathname.startsWith('/category/')) {
+      document.title = `${pathname.replace('/category/', '')} — KidsZoon`;
+    } else if (pathname.startsWith('/help/')) {
+      document.title = 'Help & Policies — KidsZoon';
+    } else if (pathname.startsWith('/product/')) {
+      // ProductPage updates document.title with exact product name
+    } else {
+      document.title = 'KidsZoon — Kids Clothing & Co-ord Sets';
+    }
+
+    if (!pathname.startsWith('/admin') && gatewayConfig.facebookPixelEnabled && gatewayConfig.facebookPixelId) {
+      trackPixelPageView(gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId);
+    }
+  }, [route, gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]);
+
+  // Keep Meta Pixel script synced whenever Admin Panel updates Pixel ID
+  useEffect(() => {
+    if (gatewayConfig.facebookPixelEnabled && gatewayConfig.facebookPixelId) {
+      syncFacebookPixel(gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId);
+    }
+  }, [gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]);
+
+  const applyServerProducts = useCallback((incoming: Product[]) => {
+    const sig = incoming
+      .map((p) => `${p.id}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.images?.[0] || ''}`)
+      .join('|');
+    if (sig === productsSigRef.current) return;
+    productsSigRef.current = sig;
+    productDetailCacheRef.current.clear();
+    setProducts(incoming);
+  }, []);
+
+  const getProductDetail = useCallback(async (productId: string): Promise<Product | null> => {
+    const cached = productDetailCacheRef.current.get(productId);
+    if (cached) return cached;
+
+    const inflight = productDetailPendingRef.current.get(productId);
+    if (inflight) return inflight;
+
+    const task = (async () => {
+      try {
+        const resp = await fetch(`/api/products/${encodeURIComponent(productId)}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.product) {
+            const full = data.product as Product;
+            productDetailCacheRef.current.set(productId, full);
+            return full;
+          }
+        }
+      } catch {
+        // fallback below
+      }
+      try {
+        const mod = await import('../data/products.json');
+        const list = (mod.default || []) as Product[];
+        const found = list.find((p) => p.id === productId) || null;
+        if (found) {
+          productDetailCacheRef.current.set(productId, found);
+        }
+        return found;
+      } catch {
+        return null;
+      } finally {
+        productDetailPendingRef.current.delete(productId);
+      }
+    })();
+
+    productDetailPendingRef.current.set(productId, task);
+    return task;
+  }, []);
+
+  // Initial payment gateway config & live summary product catalog load
+  useEffect(() => {
+    fetch('/api/payments/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.cashfreeEnabled === 'boolean') {
+          setGatewayConfig(data);
+        }
+      })
+      .catch(() => {
+        // ignore network hiccups on boot
+      });
+
+    fetch('/api/products?view=summary')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.products) && data.products.length > 0) {
+          applyServerProducts(data.products as Product[]);
+        }
+      })
+      .catch(() => {
+        // fallback to bundled summary catalog
+      });
+  }, [applyServerProducts]);
+
+  const upsertOrder = useCallback((incoming: Order) => {
+    setOrders((prev) => {
+      const idx = prev.findIndex((o) => o.id === incoming.id || o.ref === incoming.ref);
+      if (idx === -1) return [incoming, ...prev];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...incoming };
+      return next;
+    });
+  }, []);
+
+  // Real-time WebSocket connection with automatic HTTP polling fallback (for serverless hosts like Netlify)
+  useEffect(() => {
+    let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let failedAttempts = 0;
+
+    const startPollingFallback = () => {
+      if (pollTimer || closed) return;
+      pollTimer = setInterval(() => {
+        fetch('/api/payments/config')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data && typeof data.cashfreeEnabled === 'boolean') {
+              setGatewayConfig(data as PublicGatewayConfig);
+            }
+          })
+          .catch(() => {});
+
+        fetch('/api/products?view=summary')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data && Array.isArray(data.products) && data.products.length > 0) {
+              applyServerProducts(data.products as Product[]);
+            }
+          })
+          .catch(() => {});
+
+        if (adminToken) {
+          setLastAdminEventTick((t) => t + 1);
+        }
+      }, 20000);
+    };
+
+    const connect = () => {
+      if (closed) return;
+      let opened = false;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${window.location.host}/ws`;
+      const ws = new WebSocket(url);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        opened = true;
+        failedAttempts = 0;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        setWsConnected(true);
+        if (adminToken) {
+          ws.send(JSON.stringify({ type: 'auth:admin', token: adminToken }));
+        }
+        subscribedOrdersRef.current.forEach((orderRef) => {
+          ws.send(JSON.stringify({ type: 'subscribe:order', orderRef }));
+        });
+        subscribedPhonesRef.current.forEach((phone) => {
+          ws.send(JSON.stringify({ type: 'subscribe:chat', phone }));
+        });
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const payload = JSON.parse(String(ev.data));
+          const { event, data } = payload;
+          if (event === 'gateway:updated' && data) {
+            setGatewayConfig(data as PublicGatewayConfig);
+          } else if (event === 'products:updated' && Array.isArray(data)) {
+            applyServerProducts(data as Product[]);
+            setLastAdminEventTick((t) => t + 1);
+          } else if (
+            (event === 'order:created' ||
+              event === 'payment:updated' ||
+              event === 'order:status_changed') &&
+            data
+          ) {
+            const ord = data as Order;
+            upsertOrder(ord);
+            setLastAdminEventTick((t) => t + 1);
+          } else if (
+            event === 'admin:cashfree_updated' ||
+            event === 'admin:smbupi_updated' ||
+            event === 'admin:pixel_updated'
+          ) {
+            setLastAdminEventTick((t) => t + 1);
+          } else if (event === 'chat:message' && data) {
+            const msg = data as SupportChatMessage;
+            setLiveChatReplies((prev) => {
+              if (prev.some((x) => x.id === msg.id)) return prev;
+              return [...prev, msg];
+            });
+            setLastAdminEventTick((t) => t + 1);
+          }
+        } catch {
+          // ignore malformed messages
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        wsRef.current = null;
+        if (closed) return;
+        if (!opened) failedAttempts += 1;
+        if (failedAttempts >= 2) {
+          startPollingFallback();
+          return;
+        }
+        reconnectTimer = setTimeout(connect, 2500);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      wsRef.current?.close();
+    };
+  }, [adminToken, upsertOrder, applyServerProducts]);
+
+  // Persist user cart, wishlist, and orders locally for quick session restore
+  useEffect(() => {
+    try {
+      localStorage.setItem('kz_cart_v1', JSON.stringify(rawCart));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [rawCart]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('kz_wish_v1', JSON.stringify(wishlist));
+    } catch {
+      // ignore
+    }
+  }, [wishlist]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('kz_orders_v1', JSON.stringify(orders));
+    } catch {
+      // ignore
+    }
+  }, [orders]);
+
+  const subscribeOrderRef = useCallback((orderRef: string) => {
+    if (!orderRef) return;
+    subscribedOrdersRef.current.add(orderRef);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'subscribe:order', orderRef }));
+    }
+  }, []);
+
+  const subscribeChatPhone = useCallback((phone: string) => {
+    const clean = phone.replace(/\D+/g, '').slice(-10);
+    if (!/^[6-9]\d{9}$/.test(clean)) return;
+    subscribedPhonesRef.current.add(clean);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'subscribe:chat', phone: clean }));
+    }
+  }, []);
+
+  const setAdminSession = useCallback((token: string | null, email: string | null) => {
+    setAdminToken(token);
+    setAdminEmail(email);
+    if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'auth:admin', token }));
+    }
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const t = setTimeout(() => setToastMessage(null), 2600);
+    return () => clearTimeout(t);
+  }, [toastMessage]);
+
+  const navigate = useCallback((to: string) => {
+    const target = to.startsWith('/') ? to : `/${to}`;
+    if (target !== window.location.pathname + window.location.search) {
+      window.history.pushState({}, '', target);
+      setRoute(target);
+    }
+    setCartDrawerOpen(false);
+    setMenuDrawerOpen(false);
+    setSearchOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  const cart = useMemo(() => computeCartSummary(rawCart), [rawCart]);
+
+  const addToCart = useCallback(
+    (product: Product, size: string, qty = 1, color?: string, openDrawer = true) => {
+      const itemId = `${product.id}__${size}__${color || ''}`;
+      setRawCart((prev) => {
+        const existing = prev.find((x) => x.id === itemId);
+        if (existing) {
+          return prev.map((x) => (x.id === itemId ? { ...x, qty: x.qty + qty } : x));
+        }
+        return [
+          ...prev,
+          {
+            id: itemId,
+            productId: product.id,
+            title: product.title,
+            price: product.price,
+            mrp: product.mrp,
+            image: product.images[0] || '',
+            size,
+            color,
+            qty,
+          },
+        ];
+      });
+      if (openDrawer) {
+        setCartDrawerOpen(true);
+      }
+      trackPixelEvent(
+        gatewayConfig.facebookPixelEnabled,
+        gatewayConfig.facebookPixelId,
+        'AddToCart',
+        {
+          content_ids: [product.id],
+          content_name: product.title,
+          content_type: 'product',
+          value: product.price * qty,
+          currency: 'INR',
+        }
+      );
+      showToast('Added to cart');
+    },
+    [showToast, gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]
+  );
+
+  const updateCartQty = useCallback((itemId: string, delta: number) => {
+    setRawCart((prev) =>
+      prev
+        .map((x) => (x.id === itemId ? { ...x, qty: x.qty + delta } : x))
+        .filter((x) => x.qty > 0)
+    );
+  }, []);
+
+  const removeFromCart = useCallback((itemId: string) => {
+    setRawCart((prev) => prev.filter((x) => x.id !== itemId));
+  }, []);
+
+  const clearCart = useCallback(() => {
+    setRawCart([]);
+  }, []);
+
+  const isWishlisted = useCallback(
+    (productId: string) => wishlist.some((p) => p.id === productId),
+    [wishlist]
+  );
+
+  const toggleWishlist = useCallback(
+    (product: Product) => {
+      setWishlist((prev) => {
+        const exists = prev.some((p) => p.id === product.id);
+        if (exists) {
+          showToast('Removed from wishlist');
+          return prev.filter((p) => p.id !== product.id);
+        }
+        showToast('Saved to wishlist');
+        return [product, ...prev];
+      });
+    },
+    [showToast]
+  );
+
+  const saveAddress = useCallback((addr: SavedAddress) => {
+    setSavedAddress(addr);
+    try {
+      localStorage.setItem('address', JSON.stringify(addr));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearSavedAddress = useCallback(() => {
+    setSavedAddress(null);
+    try {
+      localStorage.removeItem('address');
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loginUser = useCallback(
+    (mobile: string, _password: string) => {
+      const cleanMobile = mobile.replace(/\D+/g, '').slice(-10);
+      if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+        showToast('Enter a valid 10-digit mobile number');
+        return false;
+      }
+      const nextUser: AccountUser = {
+        name: savedAddress?.name || 'KidsZoon Shopper',
+        mobile: cleanMobile,
+        email: savedAddress?.email || '',
+      };
+      setUser(nextUser);
+      localStorage.setItem('kz_user_v1', JSON.stringify(nextUser));
+      showToast('Logged in successfully');
+      return true;
+    },
+    [savedAddress, showToast]
+  );
+
+  const registerUser = useCallback(
+    (name: string, mobile: string, email?: string) => {
+      if (name.trim().length < 2) {
+        showToast('Please enter your name');
+        return false;
+      }
+      const cleanMobile = mobile.replace(/\D+/g, '').slice(-10);
+      if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+        showToast('Enter a valid 10-digit mobile number');
+        return false;
+      }
+      const nextUser: AccountUser = { name: name.trim(), mobile: cleanMobile, email: email?.trim() };
+      setUser(nextUser);
+      localStorage.setItem('kz_user_v1', JSON.stringify(nextUser));
+      showToast('Account created');
+      return true;
+    },
+    [showToast]
+  );
+
+  const logoutUser = useCallback(() => {
+    setUser(null);
+    localStorage.removeItem('kz_user_v1');
+    showToast('Logged out');
+  }, [showToast]);
+
+  const fetchOrdersByMobile = useCallback(
+    async (mobile: string): Promise<Order[]> => {
+      const clean = mobile.replace(/\D+/g, '').slice(-10);
+      if (!/^[6-9]\d{9}$/.test(clean)) return [];
+      try {
+        const resp = await fetch(`/api/orders?mobile=${encodeURIComponent(clean)}`);
+        if (!resp.ok) return orders.filter((o) => o.address.number === clean);
+        const data = await resp.json();
+        const serverOrders = Array.isArray(data.orders) ? (data.orders as Order[]) : [];
+        serverOrders.forEach((o) => {
+          subscribeOrderRef(o.ref);
+          upsertOrder(o);
+        });
+        return serverOrders;
+      } catch {
+        return orders.filter((o) => o.address.number === clean);
+      }
+    },
+    [orders, subscribeOrderRef, upsertOrder]
+  );
+
+  return (
+    <StoreContext.Provider
+      value={{
+        route,
+        navigate,
+        products,
+        getProductDetail,
+        cart,
+        addToCart,
+        updateCartQty,
+        removeFromCart,
+        clearCart,
+        cartDrawerOpen,
+        setCartDrawerOpen,
+        menuDrawerOpen,
+        setMenuDrawerOpen,
+        searchOpen,
+        setSearchOpen,
+        wishlist,
+        isWishlisted,
+        toggleWishlist,
+        toastMessage,
+        showToast,
+        savedAddress,
+        saveAddress,
+        clearSavedAddress,
+        user,
+        loginUser,
+        registerUser,
+        logoutUser,
+        orders,
+        upsertOrder,
+        fetchOrdersByMobile,
+        gatewayConfig,
+        wsConnected,
+        subscribeOrderRef,
+        subscribeChatPhone,
+        liveChatReplies,
+        adminToken,
+        adminEmail,
+        setAdminSession,
+        lastAdminEventTick,
+      }}
+    >
+      {children}
+    </StoreContext.Provider>
+  );
+};
+
+export function useStore() {
+  const ctx = useContext(StoreContext);
+  if (!ctx) throw new Error('useStore must be used inside StoreProvider');
+  return ctx;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "KidsZoon",
+  "description": "KidsZoon — Trendy Kids Clothing, Boys Sets, Girls Sets, Hoodie Sets & Shirt & Short Co-ords. Buy 3 Get 1 FREE with Free Shipping.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
