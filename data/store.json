@@ -22,8 +22,8 @@
   },
   "orders": [
     {
-      "id": "ord_1796642205960",
-      "ref": "ORD_20261207111645_A515959B",
+      "id": "ord_1796643061463",
+      "ref": "ORD_20261207113101_FF926918",
       "date": "07 Dec 2026",
       "status": "Awaiting UPI Payment",
       "paymentStatus": "PENDING",
@@ -60,15 +60,57 @@
         "state": "Gujarat"
       },
       "paymentMethod": "SMB UPI",
+      "createdAt": "2026-12-07T11:31:01.426Z",
+      "updatedAt": "2026-12-07T11:31:01.426Z"
+    },
+    {
+      "id": "ord_1796642205960",
+      "ref": "ORD_20261207111645_A515959B",
+      "date": "07 Dec 2026",
+      "status": "Payment Failed",
+      "paymentStatus": "FAILED",
+      "paymentGateway": "smbupi",
+      "items": [
+        {
+          "id": "f2217062e9a397a1dca429e7d70bc6ca__3-6 Months__",
+          "productId": "f2217062e9a397a1dca429e7d70bc6ca",
+          "title": "Classic Polo Kids Play Set | Premium Cotton Matching Outfit",
+          "price": 185,
+          "mrp": 1499,
+          "image": "/assets/products/img_41275e6469ae907a.webp",
+          "size": "3-6 Months",
+          "qty": 1,
+          "freeQty": 0,
+          "discount": 0,
+          "lineTotal": 185
+        }
+      ],
+      "subtotal": 185,
+      "discount": 0,
+      "total": 185,
+      "address": {
+        "number": "9876543210",
+        "email": "test@example.com",
+        "fname": "Test",
+        "lname": "User",
+        "name": "Test User",
+        "pin": "395010",
+        "flat": "122",
+        "area": "Adajan",
+        "landmark": "",
+        "city": "Surat",
+        "state": "Gujarat"
+      },
+      "paymentMethod": "SMB UPI",
       "createdAt": "2026-12-07T11:16:45.960Z",
-      "updatedAt": "2026-12-07T11:16:45.960Z"
+      "updatedAt": "2026-12-07T11:27:28.670Z"
     },
     {
       "id": "ord_1796642024427",
       "ref": "ORD_20261207111344_9F10387E",
       "date": "07 Dec 2026",
-      "status": "Awaiting UPI Payment",
-      "paymentStatus": "PENDING",
+      "status": "Payment Failed",
+      "paymentStatus": "FAILED",
       "paymentGateway": "smbupi",
       "items": [
         {
@@ -103,7 +145,7 @@
       },
       "paymentMethod": "SMB UPI",
       "createdAt": "2026-12-07T11:13:44.407Z",
-      "updatedAt": "2026-12-07T11:16:43.558Z"
+      "updatedAt": "2026-12-07T11:27:28.846Z"
     },
     {
       "id": "ord_1796641026531",

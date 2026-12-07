@@ -56,6 +56,7 @@ interface StoreContextValue {
   upsertOrder: (order: Order) => void;
   fetchOrdersByMobile: (mobile: string) => Promise<Order[]>;
   gatewayConfig: PublicGatewayConfig;
+  gatewayConfigLoaded: boolean;
   wsConnected: boolean;
   subscribeOrderRef: (orderRef: string) => void;
   subscribeChatPhone: (phone: string) => void;
@@ -147,6 +148,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     facebookPixelEnabled: false,
     facebookPixelId: '',
   });
+  const [gatewayConfigLoaded, setGatewayConfigLoaded] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [liveChatReplies, setLiveChatReplies] = useState<SupportChatMessage[]>([]);
 
@@ -275,6 +277,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       })
       .catch(() => {
         // ignore network hiccups on boot
+      })
+      .finally(() => {
+        setGatewayConfigLoaded(true);
       });
 
     fetch('/api/products?view=summary')
@@ -314,6 +319,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .then((data) => {
             if (data && typeof data.cashfreeEnabled === 'boolean') {
               setGatewayConfig(data as PublicGatewayConfig);
+              setGatewayConfigLoaded(true);
             }
           })
           .catch(() => {});
@@ -366,6 +372,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const { event, data } = payload;
           if (event === 'gateway:updated' && data) {
             setGatewayConfig(data as PublicGatewayConfig);
+            setGatewayConfigLoaded(true);
           } else if (event === 'products:updated' && Array.isArray(data)) {
             applyServerProducts(data as Product[]);
             setLastAdminEventTick((t) => t + 1);
@@ -696,6 +703,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         upsertOrder,
         fetchOrdersByMobile,
         gatewayConfig,
+        gatewayConfigLoaded,
         wsConnected,
         subscribeOrderRef,
         subscribeChatPhone,

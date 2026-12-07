@@ -1448,7 +1448,7 @@ export function createApiApp(): express.Express {
       res.status(503).json({
         ok: false,
         message:
-          'Online payment is currently unavailable. Add SMB UPI or Cashfree API keys in Admin Panel.',
+          'SMB UPI credentials are not configured on the server yet. Add SMBUPI_API_KEY and SMBUPI_API_SECRET in Secrets / Environment Variables, or configure them in /admin.',
       });
       return;
     }

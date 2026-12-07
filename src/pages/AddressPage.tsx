@@ -14,6 +14,7 @@ export const AddressPage: React.FC = () => {
     upsertOrder,
     orders,
     gatewayConfig,
+    gatewayConfigLoaded,
     subscribeOrderRef,
     navigate,
   } = useStore();
@@ -1095,20 +1096,36 @@ export const AddressPage: React.FC = () => {
                     </svg>
                     <div>
                       {selectedGateway === 'smbupi' ? (
-                        gatewayConfig.smbupiConfigured && gatewayConfig.smbupiEnabled ? (
+                        !gatewayConfigLoaded ? (
+                          <>Checking live UPI payment gateway status…</>
+                        ) : gatewayConfig.smbupiConfigured && gatewayConfig.smbupiEnabled ? (
                           <>
                             Pay instantly via QR scan, PhonePe, GPay, Paytm, or any UPI app with real-time confirmation.
                           </>
                         ) : (
                           <>
-                            Online UPI payment is currently initializing. Please refresh or select another available payment method.
+                            <strong>SMB UPI keys not set on server yet.</strong> Add{' '}
+                            <code>SMBUPI_API_KEY</code> &amp; <code>SMBUPI_API_SECRET</code> in your
+                            Secrets / Environment Variables, or{' '}
+                            <a
+                              href="/admin"
+                              style={{ textDecoration: 'underline', fontWeight: 700 }}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                navigate('/admin');
+                              }}
+                            >
+                              save them in Admin Panel →
+                            </a>
                           </>
                         )
+                      ) : !gatewayConfigLoaded ? (
+                        <>Checking live payment gateway status…</>
                       ) : gatewayConfig.cashfreeConfigured && gatewayConfig.cashfreeEnabled ? (
                         <>You&apos;ll be redirected securely to Cashfree Hosted Checkout to complete your purchase.</>
                       ) : (
                         <>
-                          This payment method is currently unavailable. Please select another available option.
+                          This payment method is currently unavailable. Please configure gateway credentials or select another available option.
                         </>
                       )}
                       <div className="kzx-pay__all">
@@ -1131,13 +1148,61 @@ export const AddressPage: React.FC = () => {
                 </div>
               </div>
 
-              <button className="kzx-btn" type="submit" disabled={submitting}>
-                {submitting
-                  ? selectedGateway === 'smbupi'
-                    ? 'Redirecting to SMB UPI…'
-                    : 'Redirecting to Cashfree…'
-                  : `Pay now · ${formatINR(cart.grandTotal)}`}
-              </button>
+              {(() => {
+                const smbReady = gatewayConfig.smbupiEnabled && gatewayConfig.smbupiConfigured;
+                const cfReady = gatewayConfig.cashfreeEnabled && gatewayConfig.cashfreeConfigured;
+                const selectedReady =
+                  selectedGateway === 'smbupi' ? smbReady : cfReady;
+                const notConfiguredYet = gatewayConfigLoaded && !smbReady && !cfReady;
+
+                return (
+                  <>
+                    <button
+                      className="kzx-btn"
+                      type="submit"
+                      disabled={submitting || !gatewayConfigLoaded || !selectedReady}
+                    >
+                      {!gatewayConfigLoaded
+                        ? 'Checking payment gateway…'
+                        : notConfiguredYet
+                          ? 'Configure SMB UPI Keys in Secrets or /admin'
+                          : submitting
+                            ? selectedGateway === 'smbupi'
+                              ? 'Starting SMB UPI…'
+                              : 'Redirecting to Cashfree…'
+                            : `Pay now · ${formatINR(cart.grandTotal)}`}
+                    </button>
+                    {notConfiguredYet && (
+                      <div
+                        className="kzx-msg"
+                        style={{
+                          marginTop: 10,
+                          background: '#fff8e1',
+                          border: '1px solid #f0d58c',
+                          color: '#5c4300',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span>
+                          Set <b>SMBUPI_API_KEY</b> &amp; <b>SMBUPI_API_SECRET</b> in Environment Secrets (recommended) or activate via Admin Panel to pay.
+                        </span>
+                        <button
+                          type="button"
+                          className="hz-btn hz-btn--secondary"
+                          style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }}
+                          onClick={() => navigate('/admin')}
+                        >
+                          Open /admin →
+                        </button>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               {errorBanner && (
                 <div className="kzx-msg error" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
