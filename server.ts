@@ -7,7 +7,7 @@ import {
   ensurePendingSyncLoop,
   getPublicGatewayPayload,
   registerRealtimeHooks,
-} from './apiApp';
+} from './apiApp.ts';
 
 interface RealtimeSocket {
   ws: WebSocket;

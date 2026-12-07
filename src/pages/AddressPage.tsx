@@ -1208,7 +1208,7 @@ export const AddressPage: React.FC = () => {
                           color: '#5c4300',
                         }}
                       >
-                        Online payment gateway is being configured on the server. Please try again in a moment.
+                        Online UPI payment is currently unavailable on this deployment. Please try again shortly.
                       </div>
                     )}
                   </>
