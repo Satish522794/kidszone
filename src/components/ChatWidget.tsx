@@ -146,7 +146,7 @@ export const ChatWidget: React.FC = () => {
     }
     pushMsg({
       sender: 'bot',
-      text: 'Thanks! Your message has been sent live to the KidsZoon Admin Panel. Keep this chat open — replies appear here in real time.',
+      text: 'Thanks! Your message has been sent to our support team. Keep this chat open — replies appear here in real time.',
     });
     setChips(MAIN_CHIPS);
   };

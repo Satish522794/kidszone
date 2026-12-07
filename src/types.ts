@@ -132,32 +132,6 @@ export interface PublicGatewayConfig {
   facebookPixelId: string;
 }
 
-export interface AdminSmbUpiSettings {
-  enabled: boolean;
-  apiKey: string;
-  hasApiSecret: boolean;
-  hasWebhookSecret?: boolean;
-  updatedAt: string;
-  lastVerifiedAt?: string;
-  lastVerifyStatus?: string;
-}
-
-export interface AdminCashfreeSettings {
-  enabled: boolean;
-  appId: string;
-  hasSecretKey: boolean;
-  env: 'sandbox' | 'production';
-  updatedAt: string;
-  lastVerifiedAt?: string;
-  lastVerifyStatus?: string;
-}
-
-export interface AdminPixelSettings {
-  enabled: boolean;
-  pixelId: string;
-  updatedAt: string;
-}
-
 export interface SupportChatMessage {
   id: string;
   phone: string;

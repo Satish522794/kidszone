@@ -1104,19 +1104,7 @@ export const AddressPage: React.FC = () => {
                           </>
                         ) : (
                           <>
-                            <strong>SMB UPI keys not set on server yet.</strong> Add{' '}
-                            <code>SMBUPI_API_KEY</code> &amp; <code>SMBUPI_API_SECRET</code> in your
-                            Secrets / Environment Variables, or{' '}
-                            <a
-                              href="/admin"
-                              style={{ textDecoration: 'underline', fontWeight: 700 }}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                navigate('/admin');
-                              }}
-                            >
-                              save them in Admin Panel →
-                            </a>
+                            Online UPI payment is currently unavailable on this server. Please check back shortly.
                           </>
                         )
                       ) : !gatewayConfigLoaded ? (
@@ -1125,7 +1113,7 @@ export const AddressPage: React.FC = () => {
                         <>You&apos;ll be redirected securely to Cashfree Hosted Checkout to complete your purchase.</>
                       ) : (
                         <>
-                          This payment method is currently unavailable. Please configure gateway credentials or select another available option.
+                          This payment method is currently unavailable. Please select another available option.
                         </>
                       )}
                       <div className="kzx-pay__all">
@@ -1165,7 +1153,7 @@ export const AddressPage: React.FC = () => {
                       {!gatewayConfigLoaded
                         ? 'Checking payment gateway…'
                         : notConfiguredYet
-                          ? 'Configure SMB UPI Keys in Secrets or /admin'
+                          ? 'Online payment temporarily unavailable'
                           : submitting
                             ? selectedGateway === 'smbupi'
                               ? 'Starting SMB UPI…'
@@ -1180,24 +1168,9 @@ export const AddressPage: React.FC = () => {
                           background: '#fff8e1',
                           border: '1px solid #f0d58c',
                           color: '#5c4300',
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          gap: 10,
-                          flexWrap: 'wrap',
                         }}
                       >
-                        <span>
-                          Set <b>SMBUPI_API_KEY</b> &amp; <b>SMBUPI_API_SECRET</b> in Environment Secrets (recommended) or activate via Admin Panel to pay.
-                        </span>
-                        <button
-                          type="button"
-                          className="hz-btn hz-btn--secondary"
-                          style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }}
-                          onClick={() => navigate('/admin')}
-                        >
-                          Open /admin →
-                        </button>
+                        Online payment gateway is being configured on the server. Please try again in a moment.
                       </div>
                     )}
                   </>

@@ -76,15 +76,6 @@ export const Footer: React.FC = () => {
             >
               Contact
             </a>
-            <a
-              href="/admin"
-              onClick={(e) => {
-                e.preventDefault();
-                navigate('/admin');
-              }}
-            >
-              Admin Panel
-            </a>
           </nav>
         </div>
         <div>

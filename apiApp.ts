@@ -99,41 +99,7 @@ interface StoredChatMsg {
   createdAt: string;
 }
 
-interface StoredAdmin {
-  email: string;
-  passwordHash: string;
-  claimedAt: string;
-}
-
-interface StoredSmbUpi {
-  enabled: boolean;
-  apiKey: string;
-  encryptedApiSecret: string;
-  encryptedWebhookSecret?: string;
-  updatedAt: string;
-  lastVerifiedAt?: string;
-  lastVerifyStatus?: string;
-}
-
-interface StoredCashfree {
-  enabled: boolean;
-  appId: string;
-  encryptedSecretKey: string;
-  env: 'sandbox' | 'production';
-  envExplicit?: boolean;
-  updatedAt: string;
-  lastVerifiedAt?: string;
-  lastVerifyStatus?: string;
-}
-
-interface StoredPixel {
-  enabled: boolean;
-  pixelId: string;
-  updatedAt: string;
-}
-
 interface PersistentStore {
-  admin: StoredAdmin | null;
   smbupi: StoredSmbUpi;
   cashfree: StoredCashfree;
   pixel: StoredPixel;
@@ -144,27 +110,17 @@ interface PersistentStore {
 }
 
 interface RealtimeHooks {
-  onGatewayUpdated?: (
-    pub: ReturnType<typeof getPublicGatewayPayload>,
-    adm: ReturnType<typeof getAdminCashfreePayload>,
-    admSmbUpi: ReturnType<typeof getAdminSmbUpiPayload>,
-    admPixel: ReturnType<typeof getAdminPixelPayload>
-  ) => void;
+  onGatewayUpdated?: (pub: ReturnType<typeof getPublicGatewayPayload>) => void;
   onOrderEvent?: (event: 'order:created' | 'payment:updated' | 'order:status_changed', order: StoredOrder) => void;
   onChatMessage?: (msg: StoredChatMsg) => void;
   onProductsUpdated?: (products: unknown[]) => void;
 }
 
-const PORT = Number(process.env.PORT || 3000);
 const IS_SERVERLESS = Boolean(
   process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
 );
 const DATA_DIR = IS_SERVERLESS ? '/tmp/kidszoon-data' : path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
-
-// Session & encryption key read from env or in-memory random fallback
-const RUNTIME_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const ENC_KEY = crypto.createHash('sha256').update(RUNTIME_SECRET).digest();
 
 // Load authoritative product catalog from JSON on boot (supports Node & Netlify bundle paths)
 const catalogCandidates = [
@@ -178,49 +134,6 @@ const catalogRaw: CatalogProduct[] = resolvedCatalogPath
   : [];
 const catalogMap = new Map<string, CatalogProduct>(catalogRaw.map((p) => [p.id, p]));
 
-function encryptText(plain: string): string {
-  if (!plain) return '';
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
-  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
-}
-
-function decryptText(payload: string): string {
-  if (!payload) return '';
-  try {
-    const parts = payload.split(':');
-    if (parts.length !== 3) return '';
-    const [ivHex, tagHex, dataHex] = parts;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    const plain = Buffer.concat([
-      decipher.update(Buffer.from(dataHex, 'hex')),
-      decipher.final(),
-    ]);
-    return plain.toString('utf8');
-  } catch {
-    return '';
-  }
-}
-
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-function verifyPasswordHash(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const storedBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
-}
-
 function safeEqualString(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
@@ -228,49 +141,32 @@ function safeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function signAdminToken(email: string): string {
-  const exp = Date.now() + 24 * 60 * 60 * 1000;
-  const payload = Buffer.from(JSON.stringify({ email, exp })).toString('base64url');
-  const sig = crypto.createHmac('sha256', RUNTIME_SECRET).update(payload).digest('base64url');
-  return `${payload}.${sig}`;
+interface StoredSmbUpi {
+  enabled: boolean;
+  updatedAt: string;
 }
 
-export function verifyAdminToken(token: string): { email: string } | null {
-  try {
-    const dot = token.indexOf('.');
-    if (dot <= 0) return null;
-    const payload = token.slice(0, dot);
-    const sig = token.slice(dot + 1);
-    const expectedSig = crypto
-      .createHmac('sha256', RUNTIME_SECRET)
-      .update(payload)
-      .digest('base64url');
-    if (!safeEqualString(sig, expectedSig)) return null;
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed.email !== 'string' || typeof parsed.exp !== 'number') return null;
-    if (Date.now() > parsed.exp) return null;
-    return { email: parsed.email };
-  } catch {
-    return null;
-  }
+interface StoredCashfree {
+  enabled: boolean;
+  env: 'sandbox' | 'production';
+  updatedAt: string;
+}
+
+interface StoredPixel {
+  enabled: boolean;
+  pixelId: string;
+  updatedAt: string;
 }
 
 function loadStore(): PersistentStore {
   const defaultStore: PersistentStore = {
-    admin: null,
     smbupi: {
       enabled: true,
-      apiKey: '',
-      encryptedApiSecret: '',
-      encryptedWebhookSecret: '',
       updatedAt: new Date().toISOString(),
     },
     cashfree: {
       enabled: true,
-      appId: '',
-      encryptedSecretKey: '',
       env: process.env.CASHFREE_ENV === 'sandbox' ? 'sandbox' : 'production',
-      envExplicit: false,
       updatedAt: new Date().toISOString(),
     },
     pixel: {
@@ -287,7 +183,6 @@ function loadStore(): PersistentStore {
     if (!fs.existsSync(STORE_PATH)) return defaultStore;
     const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
     return {
-      admin: parsed.admin || null,
       smbupi: { ...defaultStore.smbupi, ...(parsed.smbupi || {}) },
       cashfree: { ...defaultStore.cashfree, ...(parsed.cashfree || {}) },
       pixel: { ...defaultStore.pixel, ...(parsed.pixel || {}) },
@@ -316,9 +211,6 @@ function saveStore(next: PersistentStore) {
 }
 
 const store: PersistentStore = loadStore();
-let runtimeCashfreeSecret = '';
-let runtimeSmbUpiSecret = '';
-let runtimeSmbUpiWebhookSecret = '';
 
 function getEffectiveProducts(): CatalogProduct[] {
   const mergedCustom = store.customProducts.map((p) => ({
@@ -343,27 +235,13 @@ function syncCatalogMap() {
 syncCatalogMap();
 
 function getEffectiveCashfree() {
-  const envAppId = (process.env.CASHFREE_APP_ID || '').trim();
-  const envSecret = (process.env.CASHFREE_SECRET_KEY || '').trim();
-
-  // Admin Panel saved credentials take precedence over env defaults so Admin edits work live
-  const appId = store.cashfree.appId.trim() || envAppId;
-  const secretKey =
-    runtimeCashfreeSecret || decryptText(store.cashfree.encryptedSecretKey) || envSecret;
-  const envMode: 'sandbox' | 'production' = store.cashfree.envExplicit
-    ? store.cashfree.env === 'sandbox'
-      ? 'sandbox'
-      : 'production'
-    : process.env.CASHFREE_ENV === 'sandbox'
-      ? 'sandbox'
-      : process.env.CASHFREE_ENV === 'production'
-        ? 'production'
-        : store.cashfree.env === 'sandbox'
-          ? 'sandbox'
-          : 'production';
+  const appId = (process.env.CASHFREE_APP_ID || '').trim();
+  const secretKey = (process.env.CASHFREE_SECRET_KEY || '').trim();
+  const envMode: 'sandbox' | 'production' =
+    process.env.CASHFREE_ENV === 'sandbox' ? 'sandbox' : 'production';
 
   return {
-    enabled: store.cashfree.enabled,
+    enabled: Boolean(appId && secretKey),
     configured: Boolean(appId && secretKey),
     appId,
     secretKey,
@@ -373,22 +251,12 @@ function getEffectiveCashfree() {
 }
 
 function getEffectiveSmbUpi() {
-  const envApiKey = (process.env.SMBUPI_API_KEY || '').trim();
-  const envApiSecret = (process.env.SMBUPI_API_SECRET || '').trim();
-  const envWebhookSecret = (process.env.SMBUPI_WEBHOOK_SECRET || '').trim();
-
-  // Admin Panel saved credentials take precedence over env defaults so Admin edits work live
-  const apiKey = store.smbupi.apiKey.trim() || envApiKey;
-  const apiSecret =
-    runtimeSmbUpiSecret || decryptText(store.smbupi.encryptedApiSecret) || envApiSecret;
-  const webhookSecret =
-    runtimeSmbUpiWebhookSecret ||
-    decryptText(store.smbupi.encryptedWebhookSecret || '') ||
-    envWebhookSecret ||
-    apiSecret;
+  const apiKey = (process.env.SMBUPI_API_KEY || '').trim();
+  const apiSecret = (process.env.SMBUPI_API_SECRET || '').trim();
+  const webhookSecret = (process.env.SMBUPI_WEBHOOK_SECRET || '').trim() || apiSecret;
 
   return {
-    enabled: store.smbupi.enabled,
+    enabled: Boolean(apiKey && apiSecret),
     configured: Boolean(apiKey && apiSecret),
     apiKey,
     apiSecret,
@@ -403,13 +271,10 @@ function sanitizePixelId(raw: string): string {
 }
 
 function getEffectivePixel() {
-  const envPixel = sanitizePixelId(process.env.FACEBOOK_PIXEL_ID || '');
-  const storedPixel = sanitizePixelId(store.pixel.pixelId || '');
-  const pixelId = storedPixel || envPixel;
+  const pixelId = sanitizePixelId(process.env.FACEBOOK_PIXEL_ID || '');
   return {
-    enabled: store.pixel.enabled,
+    enabled: Boolean(pixelId),
     pixelId,
-    updatedAt: store.pixel.updatedAt,
   };
 }
 
@@ -433,41 +298,6 @@ export function getPublicGatewayPayload() {
     cashfreeEnv: cf.env,
     facebookPixelEnabled: Boolean(px.enabled && px.pixelId),
     facebookPixelId: px.enabled ? px.pixelId : '',
-  };
-}
-
-export function getAdminSmbUpiPayload() {
-  const smb = getEffectiveSmbUpi();
-  return {
-    enabled: store.smbupi.enabled,
-    apiKey: smb.apiKey,
-    hasApiSecret: Boolean(smb.apiSecret),
-    hasWebhookSecret: Boolean(smb.webhookSecret),
-    updatedAt: store.smbupi.updatedAt,
-    lastVerifiedAt: store.smbupi.lastVerifiedAt,
-    lastVerifyStatus: store.smbupi.lastVerifyStatus,
-  };
-}
-
-export function getAdminCashfreePayload() {
-  const cf = getEffectiveCashfree();
-  return {
-    enabled: store.cashfree.enabled,
-    appId: cf.appId,
-    hasSecretKey: Boolean(cf.secretKey),
-    env: cf.env,
-    updatedAt: store.cashfree.updatedAt,
-    lastVerifiedAt: store.cashfree.lastVerifiedAt,
-    lastVerifyStatus: store.cashfree.lastVerifyStatus,
-  };
-}
-
-export function getAdminPixelPayload() {
-  const px = getEffectivePixel();
-  return {
-    enabled: px.enabled,
-    pixelId: px.pixelId,
-    updatedAt: px.updatedAt,
   };
 }
 
@@ -940,14 +770,6 @@ export function registerRealtimeHooks(hooks: RealtimeHooks) {
   realtimeHooks = hooks;
 }
 
-function broadcastGatewayUpdate() {
-  const pub = getPublicGatewayPayload();
-  const adm = getAdminCashfreePayload();
-  const admSmbUpi = getAdminSmbUpiPayload();
-  const admPixel = getAdminPixelPayload();
-  realtimeHooks.onGatewayUpdated?.(pub, adm, admSmbUpi, admPixel);
-}
-
 function broadcastOrderEvent(
   event: 'order:created' | 'payment:updated' | 'order:status_changed',
   order: StoredOrder
@@ -1015,14 +837,6 @@ function sendCachedJson(
   } else {
     res.send(cached.json);
   }
-}
-
-function broadcastProductsUpdate() {
-  syncCatalogMap();
-  cachedSummaryCatalog = null;
-  cachedFullCatalog = null;
-  const visible = getEffectiveProducts().filter((p) => !p.hidden).map(toSummaryProduct);
-  realtimeHooks.onProductsUpdated?.(visible);
 }
 
 // Real-time background payment sync across active gateways (SMB UPI & Cashfree)
@@ -1102,32 +916,6 @@ export function ensurePendingSyncLoop() {
   }, 4000);
 }
 
-function getEnvAdminCreds(): { email: string; password: string } | null {
-  const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-  const password = (process.env.ADMIN_PASSWORD || '').trim();
-  if (email && password) return { email, password };
-  return null;
-}
-
-function requireAdmin(
-  req: express.Request,
-  res: express.Response,
-  next: express.NextFunction
-) {
-  const auth = req.headers.authorization || '';
-  if (!auth.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Unauthorized: missing token' });
-    return;
-  }
-  const verified = verifyAdminToken(auth.slice(7).trim());
-  if (!verified) {
-    res.status(401).json({ error: 'Unauthorized: invalid or expired session' });
-    return;
-  }
-  (req as express.Request & { adminEmail?: string }).adminEmail = verified.email;
-  next();
-}
-
 export function createApiApp(): express.Express {
   const app = express();
 
@@ -1185,246 +973,6 @@ export function createApiApp(): express.Express {
     sendCachedJson(req, res, payload, 'public, max-age=60, stale-while-revalidate=300');
   });
 
-  // Admin Status
-  app.get('/api/admin/status', (_req, res) => {
-    const envAdmin = getEnvAdminCreds();
-    const configured = Boolean(envAdmin || store.admin);
-    res.json({
-      configured,
-      envConfigured: Boolean(envAdmin),
-      claimedEmail: store.admin?.email || envAdmin?.email || null,
-    });
-  });
-
-  // First-Run Admin Claim
-  app.post('/api/admin/claim', (req, res) => {
-    const envAdmin = getEnvAdminCreds();
-    if (envAdmin || store.admin) {
-      res.status(409).json({ error: 'Admin account is already configured. Please sign in.' });
-      return;
-    }
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Please enter a valid admin email ID.' });
-      return;
-    }
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters.' });
-      return;
-    }
-    store.admin = {
-      email,
-      passwordHash: hashPassword(password),
-      claimedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-    res.json({ token: signAdminToken(email), admin: { email } });
-  });
-
-  // Admin Login
-  app.post('/api/admin/login', (req, res) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-    const envAdmin = getEnvAdminCreds();
-    if (envAdmin) {
-      if (safeEqualString(email, envAdmin.email) && safeEqualString(password, envAdmin.password)) {
-        res.json({ token: signAdminToken(envAdmin.email), admin: { email: envAdmin.email } });
-        return;
-      }
-      res.status(401).json({ error: 'Invalid email ID or password.' });
-      return;
-    }
-
-    if (!store.admin) {
-      res.status(400).json({ error: 'Admin account not set up yet.' });
-      return;
-    }
-    if (safeEqualString(email, store.admin.email) && verifyPasswordHash(password, store.admin.passwordHash)) {
-      res.json({ token: signAdminToken(store.admin.email), admin: { email: store.admin.email } });
-      return;
-    }
-    res.status(401).json({ error: 'Invalid email ID or password.' });
-  });
-
-  // Admin SMB UPI Gateway Settings (X-API-Key + X-API-Secret)
-  app.get('/api/admin/smbupi', requireAdmin, (_req, res) => {
-    res.json(getAdminSmbUpiPayload());
-  });
-
-  app.put('/api/admin/smbupi', requireAdmin, (req, res) => {
-    const body = req.body || {};
-    const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : store.smbupi.apiKey;
-    const apiSecret = typeof body.apiSecret === 'string' ? body.apiSecret.trim() : '';
-    const webhookSecret =
-      typeof body.webhookSecret === 'string' ? body.webhookSecret.trim() : '';
-    const enabled = typeof body.enabled === 'boolean' ? body.enabled : store.smbupi.enabled;
-
-    if (enabled && !apiKey) {
-      res.status(400).json({ error: 'API Key (X-API-Key) is required when activating SMB UPI.' });
-      return;
-    }
-
-    store.smbupi.apiKey = apiKey;
-    store.smbupi.enabled = enabled;
-    store.smbupi.updatedAt = new Date().toISOString();
-
-    if (apiSecret) {
-      runtimeSmbUpiSecret = apiSecret;
-      store.smbupi.encryptedApiSecret = encryptText(apiSecret);
-    }
-    if (webhookSecret) {
-      runtimeSmbUpiWebhookSecret = webhookSecret;
-      store.smbupi.encryptedWebhookSecret = encryptText(webhookSecret);
-    }
-
-    saveStore(store);
-    broadcastGatewayUpdate();
-    ensurePendingSyncLoop();
-    res.json(getAdminSmbUpiPayload());
-  });
-
-  app.post('/api/admin/smbupi/test', requireAdmin, async (_req, res) => {
-    const smb = getEffectiveSmbUpi();
-    if (!smb.apiKey || !smb.apiSecret) {
-      res.status(400).json({
-        ok: false,
-        error: 'SMB UPI API Key and API Secret are required.',
-      });
-      return;
-    }
-
-    const probe = await smbupiRequest('/check-status', { order_id: '__KZ_PING_CHECK__' });
-    store.smbupi.lastVerifiedAt = new Date().toISOString();
-
-    const msg = probe.message || '';
-    const isOrderMissing = /order.*not.*found|not found|no order|does not exist/i.test(msg);
-    const isAuthFailure =
-      probe.status === 401 ||
-      probe.status === 403 ||
-      (!isOrderMissing && /invalid|unauthoriz|secret|api.?key|credential|forbidden|signature/i.test(msg));
-
-    if (!isAuthFailure && probe.status !== 502 && (probe.ok || probe.status === 404 || isOrderMissing)) {
-      store.smbupi.lastVerifyStatus = 'Connected (LIVE)';
-      saveStore(store);
-      broadcastGatewayUpdate();
-      res.json({
-        ok: true,
-        message: 'SMB UPI API Key & API Secret verified live!',
-        settings: getAdminSmbUpiPayload(),
-      });
-      return;
-    }
-
-    store.smbupi.lastVerifyStatus = `Auth Failed (${probe.status || 'ERR'})`;
-    saveStore(store);
-    broadcastGatewayUpdate();
-    res.status(400).json({
-      ok: false,
-      error: msg || `SMB UPI rejected credentials (HTTP ${probe.status})`,
-      settings: getAdminSmbUpiPayload(),
-    });
-  });
-
-  // Admin Cashfree Gateway Settings (Public Key / App ID + Secret Key)
-  app.get('/api/admin/cashfree', requireAdmin, (_req, res) => {
-    res.json(getAdminCashfreePayload());
-  });
-
-  app.put('/api/admin/cashfree', requireAdmin, (req, res) => {
-    const body = req.body || {};
-    const appId = typeof body.appId === 'string' ? body.appId.trim() : store.cashfree.appId;
-    const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : '';
-    const envMode: 'sandbox' | 'production' =
-      body.env === 'sandbox' ? 'sandbox' : 'production';
-    const enabled = typeof body.enabled === 'boolean' ? body.enabled : store.cashfree.enabled;
-
-    if (enabled && !appId) {
-      res.status(400).json({ error: 'Public Key (App ID) is required when activating Cashfree.' });
-      return;
-    }
-
-    store.cashfree.appId = appId;
-    store.cashfree.env = envMode;
-    store.cashfree.envExplicit = true;
-    store.cashfree.enabled = enabled;
-    store.cashfree.updatedAt = new Date().toISOString();
-
-    if (secretKey) {
-      runtimeCashfreeSecret = secretKey;
-      store.cashfree.encryptedSecretKey = encryptText(secretKey);
-    }
-
-    saveStore(store);
-    broadcastGatewayUpdate();
-    ensurePendingSyncLoop();
-    res.json(getAdminCashfreePayload());
-  });
-
-  // Admin Facebook Pixel Settings
-  app.get('/api/admin/pixel', requireAdmin, (_req, res) => {
-    res.json(getAdminPixelPayload());
-  });
-
-  app.put('/api/admin/pixel', requireAdmin, (req, res) => {
-    const body = req.body || {};
-    const rawId = typeof body.pixelId === 'string' ? body.pixelId.trim() : store.pixel.pixelId;
-    const enabled = typeof body.enabled === 'boolean' ? body.enabled : store.pixel.enabled;
-
-    if (rawId && !/^\d{10,22}$/.test(rawId)) {
-      res.status(400).json({ error: 'Facebook Pixel ID must be a 10 to 22 digit number.' });
-      return;
-    }
-
-    store.pixel = {
-      enabled,
-      pixelId: rawId,
-      updatedAt: new Date().toISOString(),
-    };
-
-    saveStore(store);
-    broadcastGatewayUpdate();
-    res.json(getAdminPixelPayload());
-  });
-
-  // Live Cashfree Connection Verification (tests x-client-id & x-client-secret)
-  app.post('/api/admin/cashfree/test', requireAdmin, async (_req, res) => {
-    const cf = getEffectiveCashfree();
-    if (!cf.appId || !cf.secretKey) {
-      res.status(400).json({
-        ok: false,
-        error: 'Public Key (App ID) and Secret Key are required.',
-      });
-      return;
-    }
-
-    const probe = await cashfreeRequest('GET', '/orders/__KZ_PING_CHECK__');
-    store.cashfree.lastVerifiedAt = new Date().toISOString();
-    // Cashfree returns 404 (order not found) when auth credentials ARE valid
-    if (probe.status === 404 || probe.ok) {
-      store.cashfree.lastVerifyStatus = `Connected (${cf.env.toUpperCase()})`;
-      saveStore(store);
-      broadcastGatewayUpdate();
-      res.json({
-        ok: true,
-        status: cf.env,
-        message: `Cashfree ${cf.env.toUpperCase()} API Key & Secret Key verified!`,
-        settings: getAdminCashfreePayload(),
-      });
-      return;
-    }
-
-    store.cashfree.lastVerifyStatus = `Auth Failed (${probe.status || 'ERR'})`;
-    saveStore(store);
-    broadcastGatewayUpdate();
-    res.status(400).json({
-      ok: false,
-      error: probe.message || `Cashfree API rejected keys (HTTP ${probe.status})`,
-      settings: getAdminCashfreePayload(),
-    });
-  });
-
   // Authoritative Hosted Checkout (supports SMB UPI & Cashfree)
   app.post('/api/checkout/create-order', async (req, res) => {
     const smb = getEffectiveSmbUpi();
@@ -1448,7 +996,7 @@ export function createApiApp(): express.Express {
       res.status(503).json({
         ok: false,
         message:
-          'SMB UPI credentials are not configured on the server yet. Add SMBUPI_API_KEY and SMBUPI_API_SECRET in Secrets / Environment Variables, or configure them in /admin.',
+          'Online payment gateway is not configured on the server yet. Please set SMBUPI_API_KEY and SMBUPI_API_SECRET in environment secrets.',
       });
       return;
     }
@@ -1963,73 +1511,6 @@ export function createApiApp(): express.Express {
     res.json({ orders: matched });
   });
 
-  // Admin Orders Management
-  app.get('/api/admin/orders', requireAdmin, (_req, res) => {
-    res.json({ orders: store.orders });
-  });
-
-  app.patch('/api/admin/orders/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const nextStatus = typeof req.body?.status === 'string' ? req.body.status.trim() : '';
-    const allowedStatuses = [
-      'Awaiting UPI Payment',
-      'Awaiting Cashfree Payment',
-      'Payment Failed',
-      'Confirmed · Preparing Shipment (Est. 3-5 days)',
-      'Packed · Ready for Pickup',
-      'Shipped · In Transit',
-      'Out for Delivery',
-      'Delivered',
-      'Cancelled',
-    ];
-    if (!allowedStatuses.includes(nextStatus)) {
-      res.status(400).json({ error: 'Invalid order status value' });
-      return;
-    }
-    const order = store.orders.find((o) => o.id === id || o.ref === id);
-    if (!order) {
-      res.status(404).json({ error: 'Order not found' });
-      return;
-    }
-    order.status = nextStatus;
-    order.updatedAt = new Date().toISOString();
-    saveStore(store);
-    broadcastOrderEvent('order:status_changed', order);
-    res.json({ order });
-  });
-
-  app.post('/api/admin/orders/:id/sync-payment', requireAdmin, async (req, res) => {
-    const id = req.params.id;
-    const order = store.orders.find((o) => o.id === id || o.ref === id);
-    if (!order) {
-      res.status(404).json({ error: 'Order not found' });
-      return;
-    }
-    const gw = order.paymentGateway || (order.paymentMethod === 'SMB UPI' ? 'smbupi' : 'cashfree');
-    if (gw === 'smbupi') {
-      const smbRes = await verifySmbUpiOrder(order.ref, order.total);
-      if (smbRes.status === 'UNKNOWN' || smbRes.status === 'INVALID') {
-        res.status(502).json({ error: 'Could not sync with SMB UPI API' });
-        return;
-      }
-      applyPaymentStatus(order, smbRes.status, smbRes.utr);
-      saveStore(store);
-      broadcastOrderEvent('payment:updated', order);
-      res.json({ order, gateway: 'smbupi', gatewayStatus: smbRes.status });
-      return;
-    }
-
-    const cfStatus = await verifyCashfreeOrder(order.ref);
-    if (cfStatus === 'UNKNOWN' || cfStatus === 'INVALID') {
-      res.status(502).json({ error: 'Could not sync with Cashfree API' });
-      return;
-    }
-    syncOrderStatus(order, cfStatus);
-    saveStore(store);
-    broadcastOrderEvent('payment:updated', order);
-    res.json({ order, gateway: 'cashfree', cfStatus, gatewayStatus: cfStatus });
-  });
-
   // Real-time Support Chat Endpoints
   app.get('/api/chat/messages', (req, res) => {
     const phone = String(req.query.phone || '').replace(/\D+/g, '').slice(-10);
@@ -2061,178 +1542,6 @@ export function createApiApp(): express.Express {
     saveStore(store);
     broadcastChatMessage(msg);
     res.json({ message: msg });
-  });
-
-  app.get('/api/admin/chats', requireAdmin, (_req, res) => {
-    res.json({ messages: store.chats });
-  });
-
-  app.post('/api/admin/chats/reply', requireAdmin, (req, res) => {
-    const phone = String(req.body?.phone || '').replace(/\D+/g, '').slice(-10);
-    const bodyText = String(req.body?.body || '').trim().slice(0, 1000);
-    if (!/^[6-9]\d{9}$/.test(phone) || !bodyText) {
-      res.status(400).json({ error: 'Valid phone and reply text required' });
-      return;
-    }
-    const existing = store.chats.find((m) => m.phone === phone);
-    const msg: StoredChatMsg = {
-      id: `chat_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      phone,
-      customerName: existing?.customerName || 'Shopper',
-      sender: 'admin',
-      body: bodyText,
-      createdAt: new Date().toISOString(),
-    };
-    store.chats.push(msg);
-    if (store.chats.length > 500) store.chats.splice(0, store.chats.length - 500);
-    saveStore(store);
-    broadcastChatMessage(msg);
-    res.json({ message: msg });
-  });
-
-  // Admin Live Product Catalog Management
-  const CATEGORY_LABELS: Record<string, string> = {
-    'shirt-short': 'Shirt & Short',
-    'boys-sets': 'boys-sets',
-    'hoodie-set': 'Hoodie Set',
-    'girls-set': 'girls-set',
-  };
-
-  function isSafeImageUrl(url: string): boolean {
-    const u = url.trim();
-    return u.startsWith('/assets/') || /^https?:\/\//i.test(u);
-  }
-
-  app.get('/api/admin/products', requireAdmin, (_req, res) => {
-    res.json({ products: getEffectiveProducts() });
-  });
-
-  app.post('/api/admin/products', requireAdmin, (req, res) => {
-    const body = req.body || {};
-    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
-    const category =
-      typeof body.category === 'string' && CATEGORY_LABELS[body.category]
-        ? body.category
-        : 'shirt-short';
-    const price = Math.round(Number(body.price || 0));
-    const mrp = Math.max(price, Math.round(Number(body.mrp || price)));
-    const image = typeof body.image === 'string' ? body.image.trim() : '';
-    const onHome = typeof body.onHome === 'boolean' ? body.onHome : true;
-
-    if (title.length < 3 || price < 1 || !isSafeImageUrl(image)) {
-      res.status(400).json({
-        error: 'Valid title (min 3 chars), price (>= 1), and image URL (/assets/... or https://...) required.',
-      });
-      return;
-    }
-
-    const newProduct: CatalogProduct = {
-      id: `custom_${crypto.randomBytes(6).toString('hex')}`,
-      title,
-      category,
-      categoryLabel: CATEGORY_LABELS[category],
-      price,
-      mrp,
-      images: [image],
-      rating: 4.9,
-      reviewCount: 18,
-      bars: [88, 9, 2, 1, 0],
-      reviews: [
-        {
-          initial: 'A',
-          name: 'Ananya R.',
-          meta: 'Mumbai · 2 days ago',
-          stars: 5,
-          title: 'Lovely quality',
-          body: 'Soft fabric and vibrant finish. Kids loved wearing it right away.',
-        },
-      ],
-      sizes: [
-        '1-2 Years',
-        '2-3 Years',
-        '3-4 Years',
-        '4-5 Years',
-        '5-6 Years',
-        '6-7 Years',
-        '7-8 Years',
-      ],
-      colors: [],
-      variants: [],
-      descriptionBlocks: [
-        {
-          type: 'p',
-          text: 'Soft, breathable cotton-rich kids outfit crafted for all-day comfort and playful style.',
-        },
-      ],
-      onHome,
-      homeOrder: 0,
-      catOrder: 0,
-      hidden: false,
-      isCustom: true,
-    };
-
-    store.customProducts.unshift(newProduct);
-    saveStore(store);
-    broadcastProductsUpdate();
-    res.json({ product: newProduct });
-  });
-
-  app.patch('/api/admin/products/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const all = getEffectiveProducts();
-    const target = all.find((p) => p.id === id);
-    if (!target) {
-      res.status(404).json({ error: 'Product not found' });
-      return;
-    }
-
-    const body = req.body || {};
-    const patch: Partial<CatalogProduct> = { ...(store.productOverrides[id] || {}) };
-
-    if (typeof body.title === 'string' && body.title.trim().length >= 3) {
-      patch.title = body.title.trim().slice(0, 140);
-    }
-    if (typeof body.price === 'number' && Number.isFinite(body.price) && body.price >= 1) {
-      patch.price = Math.round(body.price);
-    }
-    if (typeof body.mrp === 'number' && Number.isFinite(body.mrp) && body.mrp >= 1) {
-      patch.mrp = Math.max(patch.price ?? target.price, Math.round(body.mrp));
-    }
-    if (typeof body.category === 'string' && CATEGORY_LABELS[body.category]) {
-      patch.category = body.category;
-      patch.categoryLabel = CATEGORY_LABELS[body.category];
-    }
-    if (typeof body.onHome === 'boolean') {
-      patch.onHome = body.onHome;
-    }
-    if (typeof body.hidden === 'boolean') {
-      patch.hidden = body.hidden;
-    }
-    if (typeof body.image === 'string' && body.image.trim() && isSafeImageUrl(body.image)) {
-      const rest = (target.images || []).slice(1);
-      patch.images = [body.image.trim(), ...rest];
-    }
-
-    store.productOverrides[id] = patch;
-    saveStore(store);
-    broadcastProductsUpdate();
-
-    const updated = getEffectiveProducts().find((p) => p.id === id);
-    res.json({ product: updated });
-  });
-
-  app.delete('/api/admin/products/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const customIdx = store.customProducts.findIndex((p) => p.id === id);
-    if (customIdx !== -1) {
-      store.customProducts.splice(customIdx, 1);
-      delete store.productOverrides[id];
-    } else {
-      delete store.productOverrides[id];
-    }
-    saveStore(store);
-    broadcastProductsUpdate();
-    res.json({ ok: true });
   });
 
   return app;

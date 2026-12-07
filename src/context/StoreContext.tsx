@@ -61,10 +61,6 @@ interface StoreContextValue {
   subscribeOrderRef: (orderRef: string) => void;
   subscribeChatPhone: (phone: string) => void;
   liveChatReplies: SupportChatMessage[];
-  adminToken: string | null;
-  adminEmail: string | null;
-  setAdminSession: (token: string | null, email: string | null) => void;
-  lastAdminEventTick: number;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -152,11 +148,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [wsConnected, setWsConnected] = useState(false);
   const [liveChatReplies, setLiveChatReplies] = useState<SupportChatMessage[]>([]);
 
-  // Admin auth token held strictly in memory (never localStorage)
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminEmail, setAdminEmail] = useState<string | null>(null);
-  const [lastAdminEventTick, setLastAdminEventTick] = useState(0);
-
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
   const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -190,7 +181,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       '/account/register': 'Create Account — KidsZoon',
       '/account/orders': 'Your Orders — KidsZoon',
       '/help': 'Help — KidsZoon',
-      '/admin': 'Admin Panel — KidsZoon',
     };
     if (titles[pathname]) {
       document.title = titles[pathname];
@@ -204,12 +194,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       document.title = 'KidsZoon — Kids Clothing & Co-ord Sets';
     }
 
-    if (!pathname.startsWith('/admin') && gatewayConfig.facebookPixelEnabled && gatewayConfig.facebookPixelId) {
+    if (gatewayConfig.facebookPixelEnabled && gatewayConfig.facebookPixelId) {
       trackPixelPageView(gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId);
     }
   }, [route, gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]);
 
-  // Keep Meta Pixel script synced whenever Admin Panel updates Pixel ID
+  // Keep Meta Pixel script synced whenever gateway config updates
   useEffect(() => {
     if (gatewayConfig.facebookPixelEnabled && gatewayConfig.facebookPixelId) {
       syncFacebookPixel(gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId);
@@ -332,10 +322,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             }
           })
           .catch(() => {});
-
-        if (adminToken) {
-          setLastAdminEventTick((t) => t + 1);
-        }
       }, 20000);
     };
 
@@ -355,9 +341,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           pollTimer = null;
         }
         setWsConnected(true);
-        if (adminToken) {
-          ws.send(JSON.stringify({ type: 'auth:admin', token: adminToken }));
-        }
         subscribedOrdersRef.current.forEach((orderRef) => {
           ws.send(JSON.stringify({ type: 'subscribe:order', orderRef }));
         });
@@ -375,7 +358,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             setGatewayConfigLoaded(true);
           } else if (event === 'products:updated' && Array.isArray(data)) {
             applyServerProducts(data as Product[]);
-            setLastAdminEventTick((t) => t + 1);
           } else if (
             (event === 'order:created' ||
               event === 'payment:updated' ||
@@ -384,20 +366,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ) {
             const ord = data as Order;
             upsertOrder(ord);
-            setLastAdminEventTick((t) => t + 1);
-          } else if (
-            event === 'admin:cashfree_updated' ||
-            event === 'admin:smbupi_updated' ||
-            event === 'admin:pixel_updated'
-          ) {
-            setLastAdminEventTick((t) => t + 1);
           } else if (event === 'chat:message' && data) {
             const msg = data as SupportChatMessage;
             setLiveChatReplies((prev) => {
               if (prev.some((x) => x.id === msg.id)) return prev;
               return [...prev, msg];
             });
-            setLastAdminEventTick((t) => t + 1);
           }
         } catch {
           // ignore malformed messages
@@ -429,7 +403,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (pollTimer) clearInterval(pollTimer);
       wsRef.current?.close();
     };
-  }, [adminToken, upsertOrder, applyServerProducts]);
+  }, [upsertOrder, applyServerProducts]);
 
   // Persist user cart, wishlist, and orders locally for quick session restore
   useEffect(() => {
@@ -470,14 +444,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     subscribedPhonesRef.current.add(clean);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'subscribe:chat', phone: clean }));
-    }
-  }, []);
-
-  const setAdminSession = useCallback((token: string | null, email: string | null) => {
-    setAdminToken(token);
-    setAdminEmail(email);
-    if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'auth:admin', token }));
     }
   }, []);
 
@@ -708,10 +674,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subscribeOrderRef,
         subscribeChatPhone,
         liveChatReplies,
-        adminToken,
-        adminEmail,
-        setAdminSession,
-        lastAdminEventTick,
       }}
     >
       {children}
