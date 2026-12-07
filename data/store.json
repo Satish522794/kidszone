@@ -21,6 +21,48 @@
   },
   "orders": [
     {
+      "id": "ord_1796644267080",
+      "ref": "ORD_20261207115107_5BAB31D6",
+      "date": "07 Dec 2026",
+      "status": "Awaiting UPI Payment",
+      "paymentStatus": "PENDING",
+      "paymentGateway": "smbupi",
+      "items": [
+        {
+          "id": "f2217062e9a397a1dca429e7d70bc6ca__3-6 Months__",
+          "productId": "f2217062e9a397a1dca429e7d70bc6ca",
+          "title": "Classic Polo Kids Play Set | Premium Cotton Matching Outfit",
+          "price": 185,
+          "mrp": 1499,
+          "image": "/assets/products/img_41275e6469ae907a.webp",
+          "size": "3-6 Months",
+          "qty": 1,
+          "freeQty": 0,
+          "discount": 0,
+          "lineTotal": 185
+        }
+      ],
+      "subtotal": 185,
+      "discount": 0,
+      "total": 185,
+      "address": {
+        "number": "9876543210",
+        "email": "a@b.com",
+        "fname": "Test",
+        "lname": "User",
+        "name": "Test User",
+        "pin": "395010",
+        "flat": "122",
+        "area": "Adajan",
+        "landmark": "",
+        "city": "Surat",
+        "state": "Gujarat"
+      },
+      "paymentMethod": "SMB UPI",
+      "createdAt": "2026-12-07T11:51:07.056Z",
+      "updatedAt": "2026-12-07T11:51:14.250Z"
+    },
+    {
       "id": "ord_1796643928404",
       "ref": "ORD_20261207114528_A6CA32ED",
       "date": "07 Dec 2026",
@@ -60,14 +102,14 @@
       },
       "paymentMethod": "SMB UPI",
       "createdAt": "2026-12-07T11:45:28.382Z",
-      "updatedAt": "2026-12-07T11:45:35.792Z"
+      "updatedAt": "2026-12-07T11:51:10.988Z"
     },
     {
       "id": "ord_1796643568424",
       "ref": "ORD_20261207113928_B44D1F91",
       "date": "07 Dec 2026",
-      "status": "Awaiting UPI Payment",
-      "paymentStatus": "PENDING",
+      "status": "Payment Failed",
+      "paymentStatus": "FAILED",
       "paymentGateway": "smbupi",
       "items": [
         {
@@ -141,7 +183,7 @@
       },
       "paymentMethod": "SMB UPI",
       "createdAt": "2026-12-07T11:39:28.406Z",
-      "updatedAt": "2026-12-07T11:45:33.191Z"
+      "updatedAt": "2026-12-07T11:49:34.157Z"
     },
     {
       "id": "ord_1796643061463",

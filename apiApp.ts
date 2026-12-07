@@ -573,7 +573,7 @@ async function smbupiRequest(apiPath: string, payload: Record<string, unknown>) 
 async function verifySmbUpiOrder(
   orderId: string,
   expectedAmount?: number
-): Promise<{ status: 'PAID' | 'PENDING' | 'FAILED' | 'UNKNOWN' | 'INVALID'; utr?: string }> {
+): Promise<{ status: 'PAID' | 'PENDING' | 'FAILED' | 'UNKNOWN' | 'INVALID'; utr?: string; amount?: number }> {
   if (!validOrderId(orderId)) return { status: 'INVALID' };
   const resp = await smbupiRequest('/check-status', { order_id: orderId });
   if (!resp.ok) return { status: 'UNKNOWN' };
@@ -587,16 +587,17 @@ async function verifySmbUpiOrder(
 
   const utrRaw = rawData?.utr ?? outer.utr;
   const utr = typeof utrRaw === 'string' && utrRaw.trim() ? utrRaw.trim() : undefined;
+  const rawAmt = rawData?.amount ?? outer.amount;
+  const parsedAmount = rawAmt !== undefined && Number.isFinite(Number(rawAmt)) ? Number(rawAmt) : undefined;
 
-  if (expectedAmount !== undefined && rawData && rawData.amount !== undefined) {
-    const returnedAmount = Number(rawData.amount);
-    if (Number.isFinite(returnedAmount) && Math.abs(returnedAmount - expectedAmount) > 1) {
-      return { status: 'FAILED', utr };
+  if (expectedAmount !== undefined && parsedAmount !== undefined) {
+    if (Math.abs(parsedAmount - expectedAmount) > 1) {
+      return { status: 'FAILED', utr, amount: parsedAmount };
     }
   }
 
   if (txStatus === 'success' || txStatus === 'paid' || txStatus === 'completed' || txStatus === 'captured') {
-    return { status: 'PAID', utr };
+    return { status: 'PAID', utr, amount: parsedAmount };
   }
   if (
     txStatus === 'failed' ||
@@ -606,7 +607,7 @@ async function verifySmbUpiOrder(
     txStatus === 'canceled' ||
     txStatus === 'rejected'
   ) {
-    return { status: 'FAILED', utr };
+    return { status: 'FAILED', utr, amount: parsedAmount };
   }
   if (
     txStatus === 'pending' ||
@@ -615,10 +616,10 @@ async function verifySmbUpiOrder(
     txStatus === 'processing' ||
     txStatus === 'active'
   ) {
-    return { status: 'PENDING', utr };
+    return { status: 'PENDING', utr, amount: parsedAmount };
   }
 
-  return { status: 'UNKNOWN', utr };
+  return { status: 'UNKNOWN', utr, amount: parsedAmount };
 }
 
 async function verifyCashfreeOrder(orderId: string): Promise<string> {
@@ -1254,6 +1255,41 @@ export function createApiApp(): express.Express {
 
     const order = store.orders.find((o) => o.ref === orderRef);
     if (!order) {
+      const smb = getEffectiveSmbUpi();
+      if (smb.enabled && smb.configured) {
+        const smbRes = await verifySmbUpiOrder(orderRef);
+        if (smbRes.status !== 'UNKNOWN' && smbRes.status !== 'INVALID') {
+          res.json({
+            orderRef,
+            gateway: 'smbupi',
+            gatewayStatus: smbRes.status,
+            paymentStatus: smbRes.status,
+            utr: smbRes.utr,
+            amount: smbRes.amount,
+          });
+          return;
+        }
+      }
+      const cf = getEffectiveCashfree();
+      if (cf.enabled && cf.configured) {
+        const cfStatus = await verifyCashfreeOrder(orderRef);
+        if (cfStatus !== 'UNKNOWN' && cfStatus !== 'INVALID') {
+          const paymentStatus =
+            cfStatus === 'PAID'
+              ? 'PAID'
+              : cfStatus === 'EXPIRED' || cfStatus === 'TERMINATED'
+                ? 'FAILED'
+                : 'PENDING';
+          res.json({
+            orderRef,
+            gateway: 'cashfree',
+            cfStatus,
+            gatewayStatus: paymentStatus,
+            paymentStatus,
+          });
+          return;
+        }
+      }
       res.status(404).json({ error: 'Order not found.' });
       return;
     }

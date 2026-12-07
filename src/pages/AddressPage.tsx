@@ -125,8 +125,46 @@ export const AddressPage: React.FC = () => {
         body: JSON.stringify({ orderRef }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (data.order) {
-        const verified = data.order as Order;
+      let verified: Order | null = (data.order as Order | undefined) || null;
+      if (!verified && (data.paymentStatus === 'PAID' || data.paymentStatus === 'PENDING' || data.paymentStatus === 'FAILED')) {
+        const localExisting = orders.find((o) => o.ref === orderRef);
+        const serverStatus = data.paymentStatus as 'PAID' | 'PENDING' | 'FAILED';
+        const serverAmt = typeof data.amount === 'number' ? data.amount : undefined;
+        const amountMismatch =
+          localExisting && serverAmt !== undefined && Math.abs(serverAmt - localExisting.total) > 1;
+        const finalPayStatus: 'PAID' | 'PENDING' | 'FAILED' = amountMismatch ? 'FAILED' : serverStatus;
+        if (localExisting) {
+          verified = {
+            ...localExisting,
+            paymentStatus: finalPayStatus,
+            utr: typeof data.utr === 'string' && data.utr ? data.utr : localExisting.utr,
+            status:
+              finalPayStatus === 'PAID'
+                ? 'Confirmed · Preparing Shipment (Est. 3-5 days)'
+                : finalPayStatus === 'FAILED'
+                  ? 'Payment Failed'
+                  : localExisting.status,
+          };
+        } else if (finalPayStatus === 'PAID') {
+          verified = {
+            id: `ord_${Date.now()}`,
+            ref: orderRef,
+            date: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+            status: 'Confirmed · Preparing Shipment (Est. 3-5 days)',
+            paymentStatus: 'PAID',
+            paymentGateway: data.gateway === 'cashfree' ? 'cashfree' : 'smbupi',
+            utr: typeof data.utr === 'string' ? data.utr : undefined,
+            items: cart.items,
+            subtotal: cart.subtotal,
+            discount: cart.discount,
+            total: serverAmt ?? cart.grandTotal,
+            address: form,
+            paymentMethod: data.gateway === 'cashfree' ? 'Cashfree' : 'SMB UPI',
+          };
+        }
+      }
+
+      if (verified) {
         upsertOrder(verified);
         if (verified.paymentStatus === 'PAID') {
           setPendingPollRef(null);
