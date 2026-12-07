@@ -47,7 +47,13 @@ export const AddressPage: React.FC = () => {
     paymentUrl?: string;
     qrImageUrl?: string;
     upiIntent?: string;
+    paytmIntent?: string;
+    upiId?: string;
+    payeeName?: string;
   } | null>(null);
+  const [qrNotice, setQrNotice] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<'upi' | 'amount' | null>(null);
+  const [sharingQr, setSharingQr] = useState(false);
   const [selectedGateway, setSelectedGateway] = useState<PaymentGatewayId>(
     gatewayConfig.activeGateway || 'smbupi'
   );
@@ -143,11 +149,15 @@ export const AddressPage: React.FC = () => {
         } else if (verified.paymentStatus === 'PENDING') {
           setConfirmedOrder(null);
           setPendingPollRef(orderRef);
-          setErrorBanner('Payment is still confirming in real time. Please wait a moment or retry.');
+          if (!silent) {
+            setErrorBanner('Payment is still confirming in real time. Please complete payment in your UPI app and wait a moment.');
+          }
         } else {
           setConfirmedOrder(null);
           setPendingPollRef(null);
-          setErrorBanner('Payment was not completed. Please try again.');
+          if (!silent) {
+            setErrorBanner('Payment was not completed. Please try again.');
+          }
         }
       } else if (!silent && !resp.ok && data.error) {
         setErrorBanner(data.error);
@@ -175,13 +185,13 @@ export const AddressPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Gentle real-time fallback poll while an order returned as PENDING
+  // Gentle real-time fallback poll while an order is PENDING (up to ~3.5 minutes)
   useEffect(() => {
     if (!pendingPollRef) return;
     let attempts = 0;
     const timer = setInterval(() => {
       attempts += 1;
-      if (attempts > 12) {
+      if (attempts > 60) {
         clearInterval(timer);
         setPendingPollRef(null);
         return;
@@ -410,7 +420,7 @@ export const AddressPage: React.FC = () => {
         setErrorBanner(
           data.message ||
             data.error ||
-            'Unable to start online payment. Configure SMB UPI or Cashfree keys in Admin Panel (/admin).'
+            'Online payment is temporarily unavailable. Please try again shortly.'
         );
         setSubmitting(false);
         return;
@@ -421,27 +431,147 @@ export const AddressPage: React.FC = () => {
         subscribeOrderRef((data.order as Order).ref);
       }
 
-      const redirectTarget = String(data.redirect_url || data.payment_url || '');
+      const redirectTarget =
+        typeof data.redirect_url === 'string' && /^https?:\/\//i.test(data.redirect_url)
+          ? data.redirect_url
+          : typeof data.payment_url === 'string' && /^https?:\/\//i.test(data.payment_url)
+            ? data.payment_url
+            : '';
+
       if (hasInlineUpi) {
         const orderRef = String(data.order_id || data.order?.ref || '');
+        const safeQr =
+          typeof data.qr_image_url === 'string' &&
+          /^(https?:\/\/|data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,)/i.test(data.qr_image_url)
+            ? data.qr_image_url
+            : undefined;
+        const safeUpi =
+          typeof data.upi_intent === 'string' && /^upi:\/\/pay\?/i.test(data.upi_intent)
+            ? data.upi_intent
+            : undefined;
+        const safePaytm =
+          typeof data.paytm_intent === 'string' && /^paytmmp:\/\/cash_wallet\?/i.test(data.paytm_intent)
+            ? data.paytm_intent
+            : undefined;
+
         setActiveOrderRef(orderRef);
         setPendingPollRef(orderRef);
+        setQrNotice(null);
+        setCopiedField(null);
         setSubmitting(false);
         setUpiModal({
           orderRef,
           amount: cart.grandTotal,
           paymentUrl: redirectTarget || undefined,
-          qrImageUrl: data.qr_image_url ? String(data.qr_image_url) : undefined,
-          upiIntent: data.upi_intent ? String(data.upi_intent) : undefined,
+          qrImageUrl: safeQr,
+          upiIntent: safeUpi,
+          paytmIntent: safePaytm,
+          upiId: typeof data.upi_id === 'string' ? data.upi_id : undefined,
+          payeeName: typeof data.payee_name === 'string' ? data.payee_name : undefined,
         });
         return;
       }
 
       // Redirect customer directly to hosted payment URL (SMB UPI / Cashfree)
-      window.location.assign(redirectTarget);
+      if (redirectTarget) {
+        window.location.assign(redirectTarget);
+      }
     } catch {
       setErrorBanner('Network error connecting to checkout server. Please try again.');
       setSubmitting(false);
+    }
+  };
+
+  const fetchQrPngBlob = async (qrUrl: string): Promise<Blob | null> => {
+    try {
+      const direct = await fetch(qrUrl);
+      if (direct.ok) {
+        return await direct.blob();
+      }
+    } catch {
+      // Fallback to same-origin QR proxy below
+    }
+    if (qrUrl.startsWith('https://api.qrserver.com/')) {
+      try {
+        const proxied = await fetch(`/api/payments/qr-image?url=${encodeURIComponent(qrUrl)}`);
+        if (proxied.ok) {
+          return await proxied.blob();
+        }
+      } catch {
+        // Ignore proxy failure
+      }
+    }
+    return null;
+  };
+
+  const triggerQrDownload = (blob: Blob, orderRef: string) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = `kidszoon-upi-${orderRef}.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  };
+
+  const handleShareQrToUpiApp = async () => {
+    if (!upiModal?.qrImageUrl) return;
+    setSharingQr(true);
+    setQrNotice(null);
+    try {
+      const blob = await fetchQrPngBlob(upiModal.qrImageUrl);
+      if (!blob) {
+        setQrNotice('Take a screenshot of this QR or copy the UPI ID below to pay in PhonePe.');
+        return;
+      }
+      const qrFile = new File([blob], `kidszoon-upi-${upiModal.orderRef}.png`, {
+        type: blob.type || 'image/png',
+      });
+      const navShare = navigator as Navigator & {
+        canShare?: (data?: ShareData) => boolean;
+      };
+      if (typeof navigator.share === 'function' && (!navShare.canShare || navShare.canShare({ files: [qrFile] }))) {
+        try {
+          await navigator.share({
+            files: [qrFile],
+            title: `Pay ₹${upiModal.amount.toFixed(2)} via UPI`,
+            text: `Order #${upiModal.orderRef}`,
+          });
+          setQrNotice('Select PhonePe or GPay from the share sheet to complete payment.');
+          return;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return;
+          }
+        }
+      }
+      triggerQrDownload(blob, upiModal.orderRef);
+      setQrNotice('QR saved! Open PhonePe → Scan any QR → Select this QR image from Gallery.');
+    } finally {
+      setSharingQr(false);
+    }
+  };
+
+  const handleDownloadQr = async () => {
+    if (!upiModal?.qrImageUrl) return;
+    setQrNotice(null);
+    const blob = await fetchQrPngBlob(upiModal.qrImageUrl);
+    if (!blob) {
+      setQrNotice('Long-press the QR code to save, or copy the UPI ID below.');
+      return;
+    }
+    triggerQrDownload(blob, upiModal.orderRef);
+    setQrNotice('QR saved! Open PhonePe → Scan any QR → Pick QR from Gallery.');
+  };
+
+  const handleCopyValue = async (text: string, field: 'upi' | 'amount') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 2000);
+    } catch {
+      setQrNotice(`Copy manually: ${text}`);
     }
   };
 
@@ -455,26 +585,29 @@ export const AddressPage: React.FC = () => {
             position: 'fixed',
             inset: 0,
             zIndex: 9999,
-            background: 'rgba(18, 17, 12, 0.6)',
+            background: 'rgba(18, 17, 12, 0.65)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             padding: 16,
+            overflowY: 'auto',
           }}
         >
           <div
             style={{
               background: '#fff',
               borderRadius: 14,
-              maxWidth: 420,
+              maxWidth: 430,
               width: '100%',
-              padding: 24,
+              padding: 20,
               textAlign: 'center',
-              boxShadow: '0 20px 50px rgba(0,0,0,0.22)',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.24)',
               border: '1px solid var(--c2)',
+              maxHeight: 'calc(100vh - 32px)',
+              overflowY: 'auto',
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
               <strong style={{ fontSize: 16 }}>Complete UPI Payment</strong>
               <button
                 type="button"
@@ -486,7 +619,7 @@ export const AddressPage: React.FC = () => {
                 style={{
                   border: 'none',
                   background: 'transparent',
-                  fontSize: 20,
+                  fontSize: 22,
                   cursor: 'pointer',
                   lineHeight: 1,
                 }}
@@ -494,21 +627,35 @@ export const AddressPage: React.FC = () => {
                 ×
               </button>
             </div>
-            <div style={{ fontSize: 22, fontWeight: 800, marginBottom: 4 }}>
+            <div style={{ fontSize: 24, fontWeight: 800, marginBottom: 4 }}>
               {formatINR(upiModal.amount)}
             </div>
-            <div className="muted" style={{ fontSize: 12.5, marginBottom: 16 }}>
-              Order #{upiModal.orderRef} · Live confirmation active
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 12,
+                fontWeight: 600,
+                color: '#0a7a42',
+                background: '#eefaf3',
+                border: '1px solid #bfe6ce',
+                borderRadius: 6,
+                padding: '4px 10px',
+                marginBottom: 14,
+              }}
+            >
+              <span>●</span> Order #{upiModal.orderRef} · Live confirmation active
             </div>
 
             {upiModal.qrImageUrl && (
-              <div style={{ marginBottom: 16 }}>
+              <div style={{ marginBottom: 14 }}>
                 <img
                   src={upiModal.qrImageUrl}
                   alt="Scan UPI QR Code to Pay"
                   style={{
-                    width: 220,
-                    height: 220,
+                    width: 204,
+                    height: 204,
                     margin: '0 auto',
                     borderRadius: 10,
                     border: '1px solid var(--c2)',
@@ -517,30 +664,131 @@ export const AddressPage: React.FC = () => {
                   }}
                 />
                 <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                  Scan with GPay, PhonePe, Paytm, or BHIM
+                  Scan with PhonePe, GPay, Paytm, or BHIM
                 </div>
               </div>
             )}
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {upiModal.upiIntent && (
-                <a
-                  href={upiModal.upiIntent}
-                  className="hz-btn hz-btn--block"
-                  style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
-                >
-                  Open UPI App (GPay / PhonePe / Paytm)
-                </a>
-              )}
-              {upiModal.paymentUrl && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+              {upiModal.qrImageUrl && (
                 <button
                   type="button"
-                  className="hz-btn hz-btn--secondary hz-btn--block"
-                  onClick={() => window.location.assign(upiModal.paymentUrl!)}
+                  className="hz-btn hz-btn--block"
+                  disabled={sharingQr}
+                  onClick={handleShareQrToUpiApp}
                 >
-                  Open Hosted Payment Page →
+                  {sharingQr ? 'Preparing QR…' : 'Pay via PhonePe / GPay (Share QR)'}
                 </button>
               )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: upiModal.qrImageUrl && (upiModal.paytmIntent || upiModal.upiIntent) ? '1fr 1fr' : '1fr', gap: 8 }}>
+                {upiModal.qrImageUrl && (
+                  <button
+                    type="button"
+                    className="hz-btn hz-btn--secondary"
+                    style={{ fontSize: 13 }}
+                    onClick={handleDownloadQr}
+                  >
+                    Save QR Image
+                  </button>
+                )}
+                {(upiModal.paytmIntent || upiModal.upiIntent) && (
+                  <a
+                    href={upiModal.paytmIntent || upiModal.upiIntent}
+                    className="hz-btn hz-btn--secondary"
+                    style={{
+                      fontSize: 13,
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    {upiModal.paytmIntent ? 'Open Paytm App' : 'Open UPI App'}
+                  </a>
+                )}
+              </div>
+
+              {upiModal.paytmIntent && upiModal.upiIntent && (
+                <a
+                  href={upiModal.upiIntent}
+                  className="hz-btn hz-btn--secondary hz-btn--block"
+                  style={{
+                    fontSize: 13,
+                    textDecoration: 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  Other UPI Apps (BHIM / Amazon Pay / CRED)
+                </a>
+              )}
+
+              {upiModal.upiId && (
+                <div
+                  style={{
+                    border: '1px solid var(--c2)',
+                    borderRadius: 10,
+                    padding: '10px 12px',
+                    background: '#faf8f1',
+                    textAlign: 'left',
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        UPI ID {upiModal.payeeName ? `(${upiModal.payeeName})` : ''}
+                      </div>
+                      <strong style={{ wordBreak: 'break-all' }}>{upiModal.upiId}</strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 30, padding: '0 10px', fontSize: 12, flexShrink: 0 }}
+                      onClick={() => handleCopyValue(upiModal.upiId!, 'upi')}
+                    >
+                      {copiedField === 'upi' ? 'Copied' : 'Copy UPI ID'}
+                    </button>
+                  </div>
+                  <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+                    Tip for PhonePe: Tap <b>Pay via PhonePe / GPay</b> above, or in PhonePe tap <b>Scan any QR → Gallery</b> / <b>To UPI ID</b> and enter exact amount{' '}
+                    <button
+                      type="button"
+                      onClick={() => handleCopyValue(upiModal.amount.toFixed(2), 'amount')}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        padding: 0,
+                        textDecoration: 'underline',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        color: 'inherit',
+                      }}
+                    >
+                      {copiedField === 'amount' ? 'Amount copied' : `₹${upiModal.amount.toFixed(2)}`}
+                    </button>
+                    .
+                  </div>
+                </div>
+              )}
+
+              {qrNotice && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: '#1b4332',
+                    background: '#eefaf3',
+                    border: '1px solid #bfe6ce',
+                    borderRadius: 8,
+                    padding: '8px 10px',
+                  }}
+                >
+                  {qrNotice}
+                </div>
+              )}
+
               <button
                 type="button"
                 className="hz-btn hz-btn--secondary hz-btn--block"
@@ -849,38 +1097,18 @@ export const AddressPage: React.FC = () => {
                       {selectedGateway === 'smbupi' ? (
                         gatewayConfig.smbupiConfigured && gatewayConfig.smbupiEnabled ? (
                           <>
-                            You&apos;ll be redirected securely to SMB UPI to pay via GPay, PhonePe, Paytm, or any UPI app with instant confirmation.
+                            Pay instantly via QR scan, PhonePe, GPay, Paytm, or any UPI app with real-time confirmation.
                           </>
                         ) : (
                           <>
-                            SMB UPI API Key &amp; Secret are not configured yet.{' '}
-                            <a
-                              href="/admin"
-                              style={{ textDecoration: 'underline', fontWeight: 700 }}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                navigate('/admin');
-                              }}
-                            >
-                              Add Keys in Admin Panel →
-                            </a>
+                            Online UPI payment is currently initializing. Please refresh or select another available payment method.
                           </>
                         )
                       ) : gatewayConfig.cashfreeConfigured && gatewayConfig.cashfreeEnabled ? (
                         <>You&apos;ll be redirected securely to Cashfree Hosted Checkout to complete your purchase.</>
                       ) : (
                         <>
-                          Payment gateway keys are not configured yet.{' '}
-                          <a
-                            href="/admin"
-                            style={{ textDecoration: 'underline', fontWeight: 700 }}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              navigate('/admin');
-                            }}
-                          >
-                            Add Keys in Admin Panel →
-                          </a>
+                          This payment method is currently unavailable. Please select another available option.
                         </>
                       )}
                       <div className="kzx-pay__all">

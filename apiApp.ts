@@ -373,13 +373,23 @@ function getEffectiveCashfree() {
 }
 
 function getEffectiveSmbUpi() {
-  const apiKey = 'pi_live_0c557d234b18e2c069143d0d5a8c85b3687251b7e4b069d5';
-  const apiSecret = 'sk_live_069569ab431321f0703e798562cc3f5a025d60322760248d';
-  const webhookSecret = 'sk_live_069569ab431321f0703e798562cc3f5a025d60322760248d';
+  const envApiKey = (process.env.SMBUPI_API_KEY || '').trim();
+  const envApiSecret = (process.env.SMBUPI_API_SECRET || '').trim();
+  const envWebhookSecret = (process.env.SMBUPI_WEBHOOK_SECRET || '').trim();
+
+  // Admin Panel saved credentials take precedence over env defaults so Admin edits work live
+  const apiKey = store.smbupi.apiKey.trim() || envApiKey;
+  const apiSecret =
+    runtimeSmbUpiSecret || decryptText(store.smbupi.encryptedApiSecret) || envApiSecret;
+  const webhookSecret =
+    runtimeSmbUpiWebhookSecret ||
+    decryptText(store.smbupi.encryptedWebhookSecret || '') ||
+    envWebhookSecret ||
+    apiSecret;
 
   return {
-    enabled: true,
-    configured: true,
+    enabled: store.smbupi.enabled,
+    configured: Boolean(apiKey && apiSecret),
     apiKey,
     apiSecret,
     webhookSecret,
@@ -500,6 +510,105 @@ function cashfreeRedirectUrl(data: Record<string, unknown>): string {
     }
   }
   return '';
+}
+
+function normalizeSmbUpiIntent(
+  rawIntent: string,
+  qrImageUrl: string,
+  orderId: string,
+  amount: number
+): { upiIntent: string; upiId: string; payeeName: string } {
+  let candidate = '';
+  if (typeof rawIntent === 'string' && /^upi:\/\/pay\?/i.test(rawIntent.trim())) {
+    candidate = rawIntent.trim();
+  } else if (typeof qrImageUrl === 'string' && /^https?:\/\//i.test(qrImageUrl)) {
+    try {
+      const qrParsed = new URL(qrImageUrl);
+      const qrData = qrParsed.searchParams.get('data') || '';
+      if (/^upi:\/\/pay\?/i.test(qrData)) {
+        candidate = qrData;
+      }
+    } catch {
+      // Ignore malformed QR URL
+    }
+  }
+
+  if (!candidate) {
+    return {
+      upiIntent: typeof rawIntent === 'string' ? rawIntent.trim() : '',
+      upiId: '',
+      payeeName: '',
+    };
+  }
+
+  try {
+    const queryIdx = candidate.indexOf('?');
+    const params = new URLSearchParams(queryIdx >= 0 ? candidate.slice(queryIdx + 1) : '');
+    const pa = (params.get('pa') || '').trim();
+    const pn = (params.get('pn') || 'Merchant').trim();
+    const am = (params.get('am') || amount.toFixed(2)).trim();
+    const cu = (params.get('cu') || 'INR').trim();
+    const cleanRef = orderId.replace(/[^A-Za-z0-9]/g, '') || `ORD${Date.now()}`;
+    const tr = (params.get('tr') || cleanRef).trim();
+    const tn = (params.get('tn') || cleanRef).trim();
+
+    if (!pa) {
+      return { upiIntent: candidate, upiId: '', payeeName: pn };
+    }
+
+    const parts = [
+      `pa=${encodeURIComponent(pa).replace(/%40/g, '@')}`,
+      `pn=${encodeURIComponent(pn)}`,
+      `am=${encodeURIComponent(am)}`,
+      `cu=${encodeURIComponent(cu)}`,
+      `tr=${encodeURIComponent(tr)}`,
+      `tn=${encodeURIComponent(tn)}`,
+    ];
+    const mc = (params.get('mc') || '').trim();
+    if (mc) parts.push(`mc=${encodeURIComponent(mc)}`);
+
+    return {
+      upiIntent: `upi://pay?${parts.join('&')}`,
+      upiId: pa,
+      payeeName: pn,
+    };
+  } catch {
+    return { upiIntent: candidate, upiId: '', payeeName: '' };
+  }
+}
+
+async function fetchHostedSmbUpiSchemes(
+  paymentUrl: string
+): Promise<{ paytmIntent: string; hostedUpiIntent: string }> {
+  if (!paymentUrl) return { paytmIntent: '', hostedUpiIntent: '' };
+  try {
+    const parsed = new URL(paymentUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || (host !== 'smbupi.com' && host !== 'www.smbupi.com')) {
+      return { paytmIntent: '', hostedUpiIntent: '' };
+    }
+    const resp = await fetch(parsed.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { Accept: 'text/html' },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!resp.ok) return { paytmIntent: '', hostedUpiIntent: '' };
+    const html = await resp.text();
+    const unescapeHtml = (s: string) => s.replace(/&amp;/g, '&').trim();
+
+    const paytmMatch = html.match(/paytmmp:\/\/cash_wallet\?[^"'\s<>]+/i);
+    const upiMatch = html.match(/upi:\/\/pay\?[^"'\s<>]+/i);
+    const paytmIntent = paytmMatch ? unescapeHtml(paytmMatch[0]) : '';
+    const hostedUpiIntent = upiMatch ? unescapeHtml(upiMatch[0]) : '';
+
+    return {
+      paytmIntent: /^paytmmp:\/\/cash_wallet\?/i.test(paytmIntent) ? paytmIntent : '',
+      hostedUpiIntent: /^upi:\/\/pay\?/i.test(hostedUpiIntent) ? hostedUpiIntent : '',
+    };
+  } catch {
+    return { paytmIntent: '', hostedUpiIntent: '' };
+  }
 }
 
 async function cashfreeRequest(
@@ -1463,11 +1572,28 @@ export function createApiApp(): express.Express {
           ? rawQr
           : '';
 
-      const rawIntent = smbRes.data.upi_intent || nested.upi_intent;
+      const rawIntent =
+        typeof smbRes.data.upi_intent === 'string'
+          ? smbRes.data.upi_intent
+          : typeof nested.upi_intent === 'string'
+            ? nested.upi_intent
+            : '';
+
+      const hostedSchemes = redirectUrl
+        ? await fetchHostedSmbUpiSchemes(redirectUrl)
+        : { paytmIntent: '', hostedUpiIntent: '' };
+
+      const normalizedUpi = normalizeSmbUpiIntent(
+        hostedSchemes.hostedUpiIntent || rawIntent,
+        qrImageUrl,
+        orderId,
+        computed.total
+      );
       const upiIntent =
-        typeof rawIntent === 'string' && /^(upi:\/\/|https?:\/\/)/i.test(rawIntent)
+        normalizedUpi.upiIntent ||
+        (typeof rawIntent === 'string' && /^(upi:\/\/|https?:\/\/)/i.test(rawIntent)
           ? rawIntent
-          : '';
+          : '');
 
       if (!redirectUrl && !qrImageUrl && !upiIntent) {
         newOrder.paymentStatus = 'FAILED';
@@ -1496,6 +1622,9 @@ export function createApiApp(): express.Express {
         payment_url: redirectUrl,
         qr_image_url: qrImageUrl,
         upi_intent: upiIntent,
+        paytm_intent: hostedSchemes.paytmIntent,
+        upi_id: normalizedUpi.upiId,
+        payee_name: normalizedUpi.payeeName,
         order: newOrder,
       });
       return;
@@ -1716,6 +1845,46 @@ export function createApiApp(): express.Express {
 
   app.post('/api/payments/smbupi/webhook', handleSmbUpiWebhook);
   app.post('/api/webhooks/pay-on-gateway', handleSmbUpiWebhook);
+
+  // Strict allowlisted QR PNG proxy so mobile Share-QR & Download-QR always work cleanly
+  app.get('/api/payments/qr-image', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Missing QR URL.' });
+      return;
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (
+        parsed.protocol !== 'https:' ||
+        parsed.hostname.toLowerCase() !== 'api.qrserver.com' ||
+        !parsed.pathname.startsWith('/v1/create-qr-code/')
+      ) {
+        res.status(400).json({ error: 'Unsupported QR image host.' });
+        return;
+      }
+      const upstream = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!upstream.ok) {
+        res.status(502).json({ error: 'Unable to fetch QR image.' });
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') || 'image/png';
+      if (!/^image\/(png|jpeg|jpg|webp|svg\+xml)/i.test(contentType)) {
+        res.status(502).json({ error: 'Invalid QR content type.' });
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(buf);
+    } catch {
+      res.status(502).json({ error: 'Unable to load QR image.' });
+    }
+  });
 
   // Real Cashfree Server-to-Server Webhook (verified using Cashfree Secret Key + verifyCashfreeOrder)
   app.post('/api/payments/cashfree/webhook', async (req, res) => {
