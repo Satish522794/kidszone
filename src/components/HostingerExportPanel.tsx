@@ -519,6 +519,23 @@ export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
             <strong>Firebase Auth:</strong> Add your Hostinger domain to Firebase Console → Authentication → Settings → Authorized domains so Google Sign-In for <code>/admin</code> works on your custom domain.
           </li>
         </ol>
+        <div
+          style={{
+            marginTop: 12,
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: '#fff8e1',
+            border: '1px solid #f0d78c',
+            fontSize: 12.5,
+          }}
+        >
+          <strong>Seeing &ldquo;Coming soon&rdquo; or blank page after connecting GitHub to Hostinger?</strong>{' '}
+          Hostinger Single Web Hosting (PHP) does not run <code>npm run build</code> on raw GitHub code, and keeps a placeholder{' '}
+          <code>default.php</code> inside <code>public_html/</code>. Delete <code>default.php</code>, create a MySQL database where Hostinger says{' '}
+          <code>Database: None</code>, import <code>kidszoon_database.sql</code> in phpMyAdmin, and either extract{' '}
+          <code>kidszoon-hostinger-ready.zip</code> directly in <code>public_html/</code> (recommended) or deploy the updated GitHub repo containing{' '}
+          <code>.htaccess</code> and <code>hostinger-export/</code> + add <code>api/config.php</code>.
+        </div>
         <div style={{ marginTop: 12 }}>
           <a
             className="hz-btn hz-btn--secondary"

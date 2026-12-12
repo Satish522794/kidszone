@@ -1,4 +1,4 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/AdminPage-DFwXVPm5.js","assets/HostingerExportPanel-ujbM6sQt.js","assets/HostingerExportPage-CDZkPLG3.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/AdminPage-BfXAg-qk.js","assets/HostingerExportPanel-CmzvNdNI.js","assets/HostingerExportPage-DDq23JOt.js"])))=>i.map(i=>d[i]);
 // \0rolldown/runtime.js
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -54607,8 +54607,8 @@ var HelpPage = ({ slug }) => {
 	});
 };
 // src/App.tsx
-var AdminPage = (0, import_react.lazy)(() => __vitePreload(() => import("./AdminPage-DFwXVPm5.js").then((m) => ({ default: m.AdminPage })), __vite__mapDeps([0,1])));
-var HostingerExportPage = (0, import_react.lazy)(() => __vitePreload(() => import("./HostingerExportPage-CDZkPLG3.js").then((m) => ({ default: m.HostingerExportPage })), __vite__mapDeps([2,1])));
+var AdminPage = (0, import_react.lazy)(() => __vitePreload(() => import("./AdminPage-BfXAg-qk.js").then((m) => ({ default: m.AdminPage })), __vite__mapDeps([0,1])));
+var HostingerExportPage = (0, import_react.lazy)(() => __vitePreload(() => import("./HostingerExportPage-DDq23JOt.js").then((m) => ({ default: m.HostingerExportPage })), __vite__mapDeps([2,1])));
 var AppRouter = () => {
 	const { route, toastMessage } = useStore();
 	const [pathname, search] = route.split("?");

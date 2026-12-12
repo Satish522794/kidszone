@@ -35,6 +35,12 @@ const CASHFREE_VERIFY_API_VERSION = '2025-01-01';
 const CASHFREE_CREATE_API_VERSION = '2022-01-01';
 
 $configPath = __DIR__ . '/config.php';
+if (!is_file($configPath) && basename(dirname(__DIR__, 2)) === 'hostinger-export') {
+    $altConfig = dirname(__DIR__, 3) . '/api/config.php';
+    if (is_file($altConfig)) {
+        $configPath = $altConfig;
+    }
+}
 if (!is_file($configPath)) {
     http_response_code(503);
     echo json_encode([

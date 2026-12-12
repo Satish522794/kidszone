@@ -1,6 +1,5 @@
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteBase /
 
   # Pass Authorization header through Apache/LiteSpeed CGI to PHP
   RewriteCond %{HTTP:Authorization} ^(.*)

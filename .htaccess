@@ -1,0 +1,22 @@
+DirectoryIndex index.html index.php
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # Pass Authorization header through Apache/LiteSpeed CGI to PHP
+  RewriteCond %{HTTP:Authorization} ^(.*)
+  RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+
+  # Block direct HTTP access to raw source, config, SQL dumps, and build artifacts when deployed via GitHub
+  RewriteRule ^(src|scripts|hostinger-templates|netlify|data|node_modules|\.git|\.github|\.aistudio)(/|$) - [F,L]
+  RewriteRule ^(apiApp\.ts|server\.ts|package\.json|bun\.lock|tsconfig\.json|vite\.config\.ts|netlify\.toml|eslint\.config\.mjs|metadata\.json|security_spec\.md|firebase-applet-config\.json|firebase-blueprint\.json|firestore\.rules.*|\.env.*|api/config(\.example)?\.php)$ - [F,L]
+  RewriteRule ^hostinger-export/(kidszoon-hostinger\.zip|kidszoon_database\.sql|README_HOSTINGER\.txt|ready) - [F,L]
+
+  # Override Hostinger default.php placeholder and serve compiled storefront
+  RewriteRule ^$ hostinger-export/public_html/index.html [L]
+  RewriteRule ^default\.php$ hostinger-export/public_html/index.html [L]
+
+  # Internally route all frontend, asset, and /api/* traffic to the compiled hostinger-export/public_html folder
+  RewriteCond %{REQUEST_URI} !^/hostinger-export/public_html/
+  RewriteRule ^(.*)$ hostinger-export/public_html/$1 [L]
+</IfModule>

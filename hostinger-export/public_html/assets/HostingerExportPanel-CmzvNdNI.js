@@ -1,4 +1,4 @@
-import { _ as require_react, n as require_jsx_runtime, v as __toESM } from "./index-Dog7_jm9.js";
+import { _ as require_react, n as require_jsx_runtime, v as __toESM } from "./index-DOugcV7R.js";
 // src/components/HostingerExportPanel.tsx
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_jsx_runtime = require_jsx_runtime();
@@ -614,6 +614,47 @@ var HostingerExportPanel = ({ adminToken, defaultCashfreeAppId = "", defaultCash
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "/admin" }),
 								" works on your custom domain."
 							] })
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						style: {
+							marginTop: 12,
+							padding: "10px 12px",
+							borderRadius: 8,
+							background: "#fff8e1",
+							border: "1px solid #f0d78c",
+							fontSize: 12.5
+						},
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Seeing “Coming soon” or blank page after connecting GitHub to Hostinger?" }),
+							" ",
+							"Hostinger Single Web Hosting (PHP) does not run ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "npm run build" }),
+							" on raw GitHub code, and keeps a placeholder",
+							" ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "default.php" }),
+							" inside ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "public_html/" }),
+							". Delete ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "default.php" }),
+							", create a MySQL database where Hostinger says",
+							" ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "Database: None" }),
+							", import ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "kidszoon_database.sql" }),
+							" in phpMyAdmin, and either extract",
+							" ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "kidszoon-hostinger-ready.zip" }),
+							" directly in ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "public_html/" }),
+							" (recommended) or deploy the updated GitHub repo containing",
+							" ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: ".htaccess" }),
+							" and ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "hostinger-export/" }),
+							" + add ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "api/config.php" }),
+							"."
 						]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
