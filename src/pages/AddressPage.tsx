@@ -56,16 +56,16 @@ export const AddressPage: React.FC = () => {
   const [copiedField, setCopiedField] = useState<'upi' | 'amount' | null>(null);
   const [sharingQr, setSharingQr] = useState(false);
   const [selectedGateway, setSelectedGateway] = useState<PaymentGatewayId>(
-    gatewayConfig.activeGateway || 'smbupi'
+    gatewayConfig.activeGateway || 'cashfree'
   );
 
   useEffect(() => {
     const smbAvail = gatewayConfig.smbupiEnabled && gatewayConfig.smbupiConfigured;
     const cfAvail = gatewayConfig.cashfreeEnabled && gatewayConfig.cashfreeConfigured;
-    if (selectedGateway === 'smbupi' && !smbAvail && cfAvail) {
-      setSelectedGateway('cashfree');
-    } else if (selectedGateway === 'cashfree' && !cfAvail && smbAvail) {
+    if (selectedGateway === 'cashfree' && !cfAvail && smbAvail) {
       setSelectedGateway('smbupi');
+    } else if (selectedGateway === 'smbupi' && !smbAvail) {
+      setSelectedGateway('cashfree');
     }
   }, [gatewayConfig, selectedGateway]);
 
@@ -1066,42 +1066,12 @@ export const AddressPage: React.FC = () => {
                   All transactions are secure and encrypted.
                 </p>
                 <div className="kzx-pay">
-                  {(gatewayConfig.smbupiEnabled || !gatewayConfig.cashfreeConfigured) && (
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      className={`kzx-pay__o ${selectedGateway === 'smbupi' ? 'on' : ''}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => setSelectedGateway('smbupi')}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedGateway('smbupi');
-                        }
-                      }}
-                    >
-                      <span className="kzx-rad" />
-                      <span className="kzx-pay__t">
-                        SMB UPI · Instant UPI (GPay, PhonePe, Paytm, BHIM)
-                        {gatewayConfig.smbupiConfigured && gatewayConfig.smbupiEnabled && (
-                          <small style={{ display: 'block', color: '#0a7a42', fontWeight: 700, fontSize: 11 }}>
-                            Instant UPI QR &amp; App Redirect Ready
-                          </small>
-                        )}
-                      </span>
-                      <span className="kzx-logos">
-                        <img src="/assets/theme/pay/upi.svg" alt="UPI" />
-                        <img src="/assets/theme/pay/paytm.svg" alt="Paytm" />
-                      </span>
-                    </div>
-                  )}
-
-                  {gatewayConfig.cashfreeEnabled && gatewayConfig.cashfreeConfigured && (
+                  {(gatewayConfig.cashfreeEnabled || !(gatewayConfig.smbupiEnabled && gatewayConfig.smbupiConfigured)) && (
                     <div
                       role="button"
                       tabIndex={0}
                       className={`kzx-pay__o ${selectedGateway === 'cashfree' ? 'on' : ''}`}
-                      style={{ cursor: 'pointer', borderTop: '1px solid var(--ln)' }}
+                      style={{ cursor: 'pointer' }}
                       onClick={() => setSelectedGateway('cashfree')}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
@@ -1113,16 +1083,46 @@ export const AddressPage: React.FC = () => {
                       <span className="kzx-rad" />
                       <span className="kzx-pay__t">
                         Cashfree · UPI, Cards, Net banking &amp; Wallets
-                        <small style={{ display: 'block', color: '#0a7a42', fontWeight: 700, fontSize: 11 }}>
-                          {gatewayConfig.cashfreeEnv === 'production'
-                            ? 'Live Hosted Checkout Ready'
-                            : 'Sandbox Test Mode Active'}
-                        </small>
+                        {gatewayConfig.cashfreeEnabled && gatewayConfig.cashfreeConfigured && (
+                          <small style={{ display: 'block', color: '#0a7a42', fontWeight: 700, fontSize: 11 }}>
+                            {gatewayConfig.cashfreeEnv === 'production'
+                              ? 'Instant Hosted Checkout Ready'
+                              : 'Sandbox Test Mode Active'}
+                          </small>
+                        )}
                       </span>
                       <span className="kzx-logos">
                         <img src="/assets/theme/pay/upi.svg" alt="UPI" />
                         <img src="/assets/theme/pay/visa.svg" alt="Visa" />
                         <img src="/assets/theme/pay/master.svg" alt="Mastercard" />
+                      </span>
+                    </div>
+                  )}
+
+                  {gatewayConfig.smbupiEnabled && gatewayConfig.smbupiConfigured && (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      className={`kzx-pay__o ${selectedGateway === 'smbupi' ? 'on' : ''}`}
+                      style={{ cursor: 'pointer', borderTop: '1px solid var(--ln)' }}
+                      onClick={() => setSelectedGateway('smbupi')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedGateway('smbupi');
+                        }
+                      }}
+                    >
+                      <span className="kzx-rad" />
+                      <span className="kzx-pay__t">
+                        SMB UPI · Instant UPI (GPay, PhonePe, Paytm, BHIM)
+                        <small style={{ display: 'block', color: '#0a7a42', fontWeight: 700, fontSize: 11 }}>
+                          Instant UPI QR &amp; App Redirect Ready
+                        </small>
+                      </span>
+                      <span className="kzx-logos">
+                        <img src="/assets/theme/pay/upi.svg" alt="UPI" />
+                        <img src="/assets/theme/pay/paytm.svg" alt="Paytm" />
                       </span>
                     </div>
                   )}
@@ -1133,25 +1133,17 @@ export const AddressPage: React.FC = () => {
                       <path d="M3 9h18M7 14h3" />
                     </svg>
                     <div>
-                      {selectedGateway === 'smbupi' ? (
-                        !gatewayConfigLoaded ? (
-                          <>Checking live UPI payment gateway status…</>
-                        ) : gatewayConfig.smbupiConfigured && gatewayConfig.smbupiEnabled ? (
-                          <>
-                            Pay instantly via QR scan, PhonePe, GPay, Paytm, or any UPI app with real-time confirmation.
-                          </>
-                        ) : (
-                          <>
-                            Online UPI payment is currently unavailable on this server. Please check back shortly.
-                          </>
-                        )
+                      {selectedGateway === 'smbupi' && gatewayConfig.smbupiConfigured && gatewayConfig.smbupiEnabled ? (
+                        <>
+                          Pay instantly via QR scan, PhonePe, GPay, Paytm, or any UPI app with real-time confirmation.
+                        </>
                       ) : !gatewayConfigLoaded ? (
                         <>Checking live payment gateway status…</>
                       ) : gatewayConfig.cashfreeConfigured && gatewayConfig.cashfreeEnabled ? (
                         <>You&apos;ll be redirected securely to Cashfree Hosted Checkout to complete your purchase.</>
                       ) : (
                         <>
-                          This payment method is currently unavailable. Please select another available option.
+                          Online payment is currently unavailable. Please try again shortly.
                         </>
                       )}
                       <div className="kzx-pay__all">
@@ -1208,7 +1200,7 @@ export const AddressPage: React.FC = () => {
                           color: '#5c4300',
                         }}
                       >
-                        Online UPI payment is currently unavailable on this deployment. Please try again shortly.
+                        Online payment is currently unavailable. Please try again shortly.
                       </div>
                     )}
                   </>
@@ -1236,7 +1228,7 @@ export const AddressPage: React.FC = () => {
                   <rect x="5" y="11" width="14" height="10" rx="2" />
                   <path d="M8 11V7a4 4 0 0 1 8 0v4" />
                 </svg>
-                Secured by {selectedGateway === 'smbupi' ? 'SMB UPI' : 'Cashfree'} · Delivery in 3-5 days · 15-day exchange
+                Secured by {selectedGateway === 'smbupi' && gatewayConfig.smbupiConfigured ? 'SMB UPI' : 'Cashfree'} · Delivery in 3-5 days · 15-day exchange
               </div>
 
               <div className="kzx-foot">

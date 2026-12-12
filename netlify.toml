@@ -5,7 +5,7 @@
 
 [functions]
   node_bundler = "esbuild"
-  included_files = ["src/data/products.json"]
+  included_files = ["src/data/products.json", "firebase-applet-config.json"]
 
 [[redirects]]
   from = "/api/*"

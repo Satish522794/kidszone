@@ -1,0 +1,316 @@
+{
+  "entities": {
+    "StorePublicSettings": {
+      "title": "StorePublicSettings",
+      "description": "Public storefront configuration for payment display mode and Meta Pixel tracking (contains zero private secrets).",
+      "type": "object",
+      "properties": {
+        "cashfreeEnabled": {
+          "type": "boolean",
+          "description": "Whether Cashfree checkout is enabled on the storefront."
+        },
+        "cashfreeEnv": {
+          "type": "string",
+          "enum": ["production", "sandbox"],
+          "description": "Active Cashfree environment mode."
+        },
+        "facebookPixelEnabled": {
+          "type": "boolean",
+          "description": "Whether Meta Pixel tracking is active on storefront pages."
+        },
+        "facebookPixelId": {
+          "type": "string",
+          "pattern": "^(\\d{10,22})?$",
+          "maxLength": 22,
+          "description": "Meta Pixel numeric ID (10 to 22 digits or empty)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": [
+        "cashfreeEnabled",
+        "cashfreeEnv",
+        "facebookPixelEnabled",
+        "facebookPixelId",
+        "updatedAt"
+      ]
+    },
+    "CatalogProduct": {
+      "title": "CatalogProduct",
+      "description": "Storefront product or admin override synchronized live across deployments.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 140
+        },
+        "category": {
+          "type": "string",
+          "enum": ["shirt-short", "boys-sets", "hoodie-set", "girls-set"]
+        },
+        "categoryLabel": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "price": {
+          "type": "number"
+        },
+        "mrp": {
+          "type": "number"
+        },
+        "images": {
+          "type": "array",
+          "description": "Bounded list of up to 10 product image URLs."
+        },
+        "onHome": {
+          "type": "boolean"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "isCustom": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "category",
+        "categoryLabel",
+        "price",
+        "mrp",
+        "images",
+        "onHome",
+        "hidden",
+        "isCustom",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Server-provisioned store admin RBAC lookup record.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "AdminOrderRecord": {
+      "title": "AdminOrderRecord",
+      "description": "Owner-only real-time order ledger synchronized with the Admin Panel.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 80
+        },
+        "ref": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_\\-]{3,50}$",
+          "maxLength": 50
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["PENDING", "PAID", "FAILED"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discount": {
+          "type": "number"
+        },
+        "total": {
+          "type": "number"
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "customerMobile": {
+          "type": "string",
+          "pattern": "^[6-9]\\d{9}$",
+          "maxLength": 10
+        },
+        "customerCity": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "customerState": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "customerPin": {
+          "type": "string",
+          "pattern": "^[1-9]\\d{5}$",
+          "maxLength": 6
+        },
+        "itemsSummary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ref",
+        "date",
+        "status",
+        "paymentStatus",
+        "paymentMethod",
+        "subtotal",
+        "discount",
+        "total",
+        "customerName",
+        "customerMobile",
+        "customerCity",
+        "customerState",
+        "customerPin",
+        "itemsSummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserOrderRecord": {
+      "title": "UserOrderRecord",
+      "description": "Authenticated customer's private order history document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "ref": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_\\-]{3,50}$",
+          "maxLength": 50
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["PENDING", "PAID", "FAILED"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "total": {
+          "type": "number"
+        },
+        "itemsSummary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "ref",
+        "date",
+        "status",
+        "paymentStatus",
+        "paymentMethod",
+        "total",
+        "itemsSummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/storeSettings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/StorePublicSettings"
+      },
+      "description": "Public storefront configuration ('public' document) readable by storefront clients, writable only by verified store owner."
+    },
+    "/products/{productId}": {
+      "schema": {
+        "$ref": "#/entities/CatalogProduct"
+      },
+      "description": "Admin-managed live catalog additions and overrides readable by storefront shoppers, writable only by verified store owner."
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminAccount"
+      },
+      "description": "Owner/Admin lookup records; readable only by matching authenticated user, immutable from client SDK."
+    },
+    "/adminOrders/{orderRef}": {
+      "schema": {
+        "$ref": "#/entities/AdminOrderRecord"
+      },
+      "description": "Owner-only real-time order ledger containing customer delivery PII; strictly locked to verified admin."
+    },
+    "/users/{userId}/orders/{orderRef}": {
+      "schema": {
+        "$ref": "#/entities/UserOrderRecord"
+      },
+      "description": "Authenticated customer's private order records isolated per userId."
+    }
+  }
+}

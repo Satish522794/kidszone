@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { Header } from './components/Header';
 import { Footer } from './components/Footer';
@@ -12,11 +12,16 @@ import { WishlistPage } from './pages/WishlistPage';
 import { AccountPage } from './pages/AccountPage';
 import { HelpPage } from './pages/HelpPage';
 
+const AdminPage = lazy(() =>
+  import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
+);
+
 const AppRouter: React.FC = () => {
   const { route, toastMessage } = useStore();
   const [pathname, search] = route.split('?');
   const params = new URLSearchParams(search || '');
   const q = params.get('q') || '';
+  const isAdminRoute = pathname === '/admin' || pathname.startsWith('/admin/');
 
   const renderPage = () => {
     if (pathname === '/' || pathname === '') {
@@ -46,6 +51,19 @@ const AppRouter: React.FC = () => {
       const sub = pathname.replace('/account', '').replace(/^\//, '');
       return <AccountPage subRoute={sub} />;
     }
+    if (isAdminRoute) {
+      return (
+        <Suspense
+          fallback={
+            <main id="main" style={{ padding: '72px 16px', textAlign: 'center' }}>
+              <div className="hz-spin" />
+            </main>
+          }
+        >
+          <AdminPage />
+        </Suspense>
+      );
+    }
     if (pathname.startsWith('/help/') || pathname === '/help') {
       const slug = pathname.replace('/help', '').replace(/^\//, '');
       return <HelpPage slug={slug || undefined} />;
@@ -58,7 +76,7 @@ const AppRouter: React.FC = () => {
       <Header />
       {renderPage()}
       <Footer />
-      <ChatWidget />
+      {!isAdminRoute && <ChatWidget />}
       <div
         className={`hz-toast ${toastMessage ? 'show' : ''}`}
         role="status"

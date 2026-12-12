@@ -23,6 +23,17 @@ import {
   trackPixelEvent,
   trackPixelPageView,
 } from '../lib/facebookPixel';
+import {
+  FirestoreProductOverride,
+  FirestorePublicStoreSettings,
+  OWNER_ADMIN_EMAIL,
+  auth,
+  getFirebaseUserEmail,
+  isVerifiedOwnerUser,
+  subscribeFirestoreProducts,
+  subscribeOwnerAuth,
+  subscribePublicStoreSettings,
+} from '../lib/firebase';
 
 interface StoreContextValue {
   route: string;
@@ -61,6 +72,10 @@ interface StoreContextValue {
   subscribeOrderRef: (orderRef: string) => void;
   subscribeChatPhone: (phone: string) => void;
   liveChatReplies: SupportChatMessage[];
+  adminToken: string | null;
+  adminEmail: string | null;
+  setAdminSession: (token: string | null, email: string | null) => void;
+  lastAdminEventTick: number;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -135,8 +150,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [products, setProducts] = useState<Product[]>(() => INITIAL_PRODUCTS.filter((p) => !p.hidden));
 
   const [gatewayConfig, setGatewayConfig] = useState<PublicGatewayConfig>({
-    activeGateway: 'smbupi',
-    smbupiEnabled: true,
+    activeGateway: 'cashfree',
+    smbupiEnabled: false,
     smbupiConfigured: false,
     cashfreeEnabled: true,
     cashfreeConfigured: false,
@@ -147,6 +162,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [gatewayConfigLoaded, setGatewayConfigLoaded] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [liveChatReplies, setLiveChatReplies] = useState<SupportChatMessage[]>([]);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [lastAdminEventTick, setLastAdminEventTick] = useState(0);
 
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
   const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
@@ -154,11 +172,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const adminTokenRef = useRef<string | null>(null);
   const subscribedOrdersRef = useRef<Set<string>>(new Set());
   const subscribedPhonesRef = useRef<Set<string>>(new Set());
   const productDetailCacheRef = useRef<Map<string, Product>>(new Map());
   const productDetailPendingRef = useRef<Map<string, Promise<Product | null>>>(new Map());
+  const baseProductsRef = useRef<Product[]>(INITIAL_PRODUCTS);
+  const firestoreOverridesRef = useRef<FirestoreProductOverride[]>([]);
   const productsSigRef = useRef<string>('');
+
+  const setAdminSession = useCallback((token: string | null, email: string | null) => {
+    adminTokenRef.current = token;
+    setAdminToken(token);
+    setAdminEmail(email);
+    if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'auth:admin', token }));
+    }
+  }, []);
 
   useEffect(() => {
     const onPop = () => {
@@ -206,15 +236,69 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]);
 
-  const applyServerProducts = useCallback((incoming: Product[]) => {
-    const sig = incoming
+  const reconcileProducts = useCallback(() => {
+    const base = baseProductsRef.current;
+    const overrides = firestoreOverridesRef.current;
+    const overrideMap = new Map<string, FirestoreProductOverride>();
+    for (const ov of overrides) {
+      overrideMap.set(ov.id, ov);
+    }
+
+    const baseIds = new Set(base.map((p) => p.id));
+    const customFromFs: Product[] = overrides
+      .filter((ov) => ov.isCustom && !baseIds.has(ov.id) && !ov.hidden)
+      .map((ov) => ({
+        id: ov.id,
+        title: ov.title,
+        category: ov.category,
+        categoryLabel: ov.categoryLabel,
+        price: ov.price,
+        mrp: ov.mrp,
+        images: ov.images,
+        rating: 4.9,
+        reviewCount: 18,
+        onHome: ov.onHome,
+        homeOrder: 0,
+        catOrder: 0,
+        hidden: ov.hidden,
+        isCustom: true,
+      }));
+
+    const mergedBase = base
+      .map((p) => {
+        const ov = overrideMap.get(p.id);
+        if (!ov) return p;
+        return {
+          ...p,
+          title: ov.title || p.title,
+          category: ov.category || p.category,
+          categoryLabel: ov.categoryLabel || p.categoryLabel,
+          price: ov.price > 0 ? ov.price : p.price,
+          mrp: ov.mrp > 0 ? ov.mrp : p.mrp,
+          images: ov.images.length > 0 ? ov.images : p.images,
+          onHome: ov.onHome,
+          hidden: ov.hidden,
+        };
+      })
+      .filter((p) => !p.hidden);
+
+    const combined = [...customFromFs, ...mergedBase];
+    const sig = combined
       .map((p) => `${p.id}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.images?.[0] || ''}`)
       .join('|');
     if (sig === productsSigRef.current) return;
     productsSigRef.current = sig;
     productDetailCacheRef.current.clear();
-    setProducts(incoming);
+    setProducts(combined);
   }, []);
+
+  const applyServerProducts = useCallback(
+    (incoming: Product[]) => {
+      baseProductsRef.current = incoming;
+      reconcileProducts();
+    },
+    [reconcileProducts]
+  );
 
   const getProductDetail = useCallback(async (productId: string): Promise<Product | null> => {
     const cached = productDetailCacheRef.current.get(productId);
@@ -262,7 +346,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data && typeof data.cashfreeEnabled === 'boolean') {
-          setGatewayConfig(data);
+          setGatewayConfig((prev) => ({
+            ...prev,
+            ...(data as PublicGatewayConfig),
+          }));
         }
       })
       .catch(() => {
@@ -284,6 +371,47 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
   }, [applyServerProducts]);
 
+  // Firebase Owner Auth + Real-Time Firestore public settings & live product catalog sync
+  useEffect(() => {
+    let authSettled = false;
+    const unsubAuth = subscribeOwnerAuth(async (fbUser) => {
+      if (isVerifiedOwnerUser(fbUser) && fbUser) {
+        authSettled = true;
+        try {
+          const token = await fbUser.getIdToken();
+          setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL);
+        } catch {
+          // Keep current session if token refresh fails transiently
+        }
+      } else if (authSettled || !isVerifiedOwnerUser(auth.currentUser)) {
+        if (!adminTokenRef.current || !auth.currentUser) {
+          setAdminSession(null, null);
+        }
+      }
+    });
+
+    const unsubSettings = subscribePublicStoreSettings((fsSettings: FirestorePublicStoreSettings) => {
+      setGatewayConfig((prev) => ({
+        ...prev,
+        cashfreeEnabled: fsSettings.cashfreeEnabled,
+        cashfreeEnv: fsSettings.cashfreeEnv,
+        facebookPixelEnabled: fsSettings.facebookPixelEnabled,
+        facebookPixelId: fsSettings.facebookPixelEnabled ? fsSettings.facebookPixelId : '',
+      }));
+    });
+
+    const unsubProducts = subscribeFirestoreProducts((items) => {
+      firestoreOverridesRef.current = items;
+      reconcileProducts();
+    });
+
+    return () => {
+      unsubAuth();
+      unsubSettings();
+      unsubProducts();
+    };
+  }, [setAdminSession, reconcileProducts]);
+
   const upsertOrder = useCallback((incoming: Order) => {
     setOrders((prev) => {
       const idx = prev.findIndex((o) => o.id === incoming.id || o.ref === incoming.ref);
@@ -299,6 +427,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let fastPollTimer: ReturnType<typeof setInterval> | null = null;
     let failedAttempts = 0;
 
     const startPollingFallback = () => {
@@ -308,7 +437,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
             if (data && typeof data.cashfreeEnabled === 'boolean') {
-              setGatewayConfig(data as PublicGatewayConfig);
+              setGatewayConfig((prev) => ({
+                ...prev,
+                ...(data as PublicGatewayConfig),
+              }));
               setGatewayConfigLoaded(true);
             }
           })
@@ -322,7 +454,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             }
           })
           .catch(() => {});
-      }, 20000);
+      }, 12000);
+
+      fastPollTimer = setInterval(() => {
+        if (adminTokenRef.current) {
+          setLastAdminEventTick((t) => t + 1);
+        }
+        subscribedPhonesRef.current.forEach((phone) => {
+          fetch(`/api/chat/messages?phone=${encodeURIComponent(phone)}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (data && Array.isArray(data.messages)) {
+                setLiveChatReplies((prev) => {
+                  const existingIds = new Set(prev.map((x) => x.id));
+                  const added = (data.messages as SupportChatMessage[]).filter(
+                    (m) => !existingIds.has(m.id)
+                  );
+                  return added.length > 0 ? [...prev, ...added] : prev;
+                });
+              }
+            })
+            .catch(() => {});
+        });
+      }, 4000);
     };
 
     const connect = () => {
@@ -340,7 +494,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           clearInterval(pollTimer);
           pollTimer = null;
         }
+        if (fastPollTimer) {
+          clearInterval(fastPollTimer);
+          fastPollTimer = null;
+        }
         setWsConnected(true);
+        if (adminTokenRef.current) {
+          ws.send(JSON.stringify({ type: 'auth:admin', token: adminTokenRef.current }));
+        }
         subscribedOrdersRef.current.forEach((orderRef) => {
           ws.send(JSON.stringify({ type: 'subscribe:order', orderRef }));
         });
@@ -356,8 +517,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (event === 'gateway:updated' && data) {
             setGatewayConfig(data as PublicGatewayConfig);
             setGatewayConfigLoaded(true);
+            setLastAdminEventTick((t) => t + 1);
+          } else if (event === 'admin:cashfree_updated' || event === 'admin:pixel_updated') {
+            setLastAdminEventTick((t) => t + 1);
           } else if (event === 'products:updated' && Array.isArray(data)) {
             applyServerProducts(data as Product[]);
+            setLastAdminEventTick((t) => t + 1);
           } else if (
             (event === 'order:created' ||
               event === 'payment:updated' ||
@@ -366,12 +531,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ) {
             const ord = data as Order;
             upsertOrder(ord);
+            setLastAdminEventTick((t) => t + 1);
           } else if (event === 'chat:message' && data) {
             const msg = data as SupportChatMessage;
             setLiveChatReplies((prev) => {
               if (prev.some((x) => x.id === msg.id)) return prev;
               return [...prev, msg];
             });
+            setLastAdminEventTick((t) => t + 1);
           }
         } catch {
           // ignore malformed messages
@@ -401,6 +568,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       closed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (pollTimer) clearInterval(pollTimer);
+      if (fastPollTimer) clearInterval(fastPollTimer);
       wsRef.current?.close();
     };
   }, [upsertOrder, applyServerProducts]);
@@ -674,6 +842,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subscribeOrderRef,
         subscribeChatPhone,
         liveChatReplies,
+        adminToken,
+        adminEmail,
+        setAdminSession,
+        lastAdminEventTick,
       }}
     >
       {children}

@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import dotenv from 'dotenv';
@@ -110,7 +112,11 @@ interface PersistentStore {
 }
 
 interface RealtimeHooks {
-  onGatewayUpdated?: (pub: ReturnType<typeof getPublicGatewayPayload>) => void;
+  onGatewayUpdated?: (
+    pub: ReturnType<typeof getPublicGatewayPayload>,
+    adm: ReturnType<typeof getAdminCashfreePayload>,
+    admPixel: ReturnType<typeof getAdminPixelPayload>
+  ) => void;
   onOrderEvent?: (event: 'order:created' | 'payment:updated' | 'order:status_changed', order: StoredOrder) => void;
   onChatMessage?: (msg: StoredChatMsg) => void;
   onProductsUpdated?: (products: unknown[]) => void;
@@ -121,6 +127,28 @@ const IS_SERVERLESS = Boolean(
 );
 const DATA_DIR = IS_SERVERLESS ? '/tmp/kidszoon-data' : path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
+
+const RUNTIME_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ENC_KEY = crypto.createHash('sha256').update(RUNTIME_SECRET).digest();
+const OWNER_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'kidezonewestyle1@gmail.com')
+  .trim()
+  .toLowerCase();
+
+const firebaseConfigCandidates = [
+  path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  '/var/task/firebase-applet-config.json',
+];
+const resolvedFirebaseConfigPath = firebaseConfigCandidates.find((p) => fs.existsSync(p));
+const parsedFirebaseConfig = resolvedFirebaseConfigPath
+  ? (JSON.parse(fs.readFileSync(resolvedFirebaseConfigPath, 'utf8')) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    })
+  : {};
+const FIREBASE_PROJECT_ID: string =
+  String(parsedFirebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0855458711').trim();
+const FIREBASE_DATABASE_ID: string =
+  String(parsedFirebaseConfig.firestoreDatabaseId || 'ai-studio-kidszoon-eee40985-2ee1-41e4-9fe8-2711b78bc450').trim();
 
 // Load authoritative product catalog from JSON on boot (supports Node & Netlify bundle paths)
 const catalogCandidates = [
@@ -134,11 +162,122 @@ const catalogRaw: CatalogProduct[] = resolvedCatalogPath
   : [];
 const catalogMap = new Map<string, CatalogProduct>(catalogRaw.map((p) => [p.id, p]));
 
+function encryptText(plain: string): string {
+  if (!plain) return '';
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptText(payload: string): string {
+  if (!payload) return '';
+  try {
+    const parts = payload.split(':');
+    if (parts.length !== 3) return '';
+    const [ivHex, tagHex, dataHex] = parts;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final(),
+    ]);
+    return plain.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 function safeEqualString(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } = {
+  certs: {},
+  expiresAt: 0,
+};
+
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && Date.now() < cachedGoogleCerts.expiresAt && Object.keys(cachedGoogleCerts.certs).length > 0) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+    { signal: AbortSignal.timeout(5000) }
+  );
+  if (!resp.ok) {
+    return cachedGoogleCerts.certs;
+  }
+  const cc = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedGoogleCerts = { certs, expiresAt: Date.now() + ttlMs };
+  return certs;
+}
+
+export async function verifyAdminToken(token: string): Promise<{ email: string } | null> {
+  if (!token || !FIREBASE_PROJECT_ID) return null;
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+      firebase?: { sign_in_provider?: string };
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== FIREBASE_PROJECT_ID ||
+      payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub ||
+      typeof payload.exp !== 'number' ||
+      payload.exp + 120 <= nowSec
+    ) {
+      return null;
+    }
+
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const isGoogleProvider = payload.firebase?.sign_in_provider === 'google.com';
+    if ((!payload.email_verified && !isGoogleProvider) || !email || !safeEqualString(email, OWNER_ADMIN_EMAIL)) {
+      return null;
+    }
+
+    let certs = await getGooglePublicCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await getGooglePublicCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(certPem, sigBuf)) return null;
+
+    return { email };
+  } catch {
+    return null;
+  }
 }
 
 interface StoredSmbUpi {
@@ -148,8 +287,13 @@ interface StoredSmbUpi {
 
 interface StoredCashfree {
   enabled: boolean;
+  appId: string;
+  encryptedSecretKey: string;
   env: 'sandbox' | 'production';
+  envExplicit?: boolean;
   updatedAt: string;
+  lastVerifiedAt?: string;
+  lastVerifyStatus?: string;
 }
 
 interface StoredPixel {
@@ -166,7 +310,10 @@ function loadStore(): PersistentStore {
     },
     cashfree: {
       enabled: true,
+      appId: '',
+      encryptedSecretKey: '',
       env: process.env.CASHFREE_ENV === 'sandbox' ? 'sandbox' : 'production',
+      envExplicit: false,
       updatedAt: new Date().toISOString(),
     },
     pixel: {
@@ -211,6 +358,7 @@ function saveStore(next: PersistentStore) {
 }
 
 const store: PersistentStore = loadStore();
+let runtimeCashfreeSecret = '';
 
 function getEffectiveProducts(): CatalogProduct[] {
   const mergedCustom = store.customProducts.map((p) => ({
@@ -235,13 +383,26 @@ function syncCatalogMap() {
 syncCatalogMap();
 
 function getEffectiveCashfree() {
-  const appId = (process.env.CASHFREE_APP_ID || '').trim();
-  const secretKey = (process.env.CASHFREE_SECRET_KEY || '').trim();
-  const envMode: 'sandbox' | 'production' =
-    process.env.CASHFREE_ENV === 'sandbox' ? 'sandbox' : 'production';
+  const envAppId = (process.env.CASHFREE_APP_ID || '').trim();
+  const envSecret = (process.env.CASHFREE_SECRET_KEY || '').trim();
+
+  const appId = store.cashfree.appId.trim() || envAppId;
+  const secretKey =
+    runtimeCashfreeSecret || decryptText(store.cashfree.encryptedSecretKey) || envSecret;
+
+  let envMode: 'sandbox' | 'production' = 'production';
+  if (store.cashfree.envExplicit) {
+    envMode = store.cashfree.env === 'sandbox' ? 'sandbox' : 'production';
+  } else if (secretKey.startsWith('cfsk_ma_prod_')) {
+    envMode = 'production';
+  } else if (secretKey.startsWith('cfsk_ma_test_')) {
+    envMode = 'sandbox';
+  } else if (process.env.CASHFREE_ENV === 'sandbox') {
+    envMode = 'sandbox';
+  }
 
   return {
-    enabled: Boolean(appId && secretKey),
+    enabled: store.cashfree.enabled,
     configured: Boolean(appId && secretKey),
     appId,
     secretKey,
@@ -271,10 +432,13 @@ function sanitizePixelId(raw: string): string {
 }
 
 function getEffectivePixel() {
-  const pixelId = sanitizePixelId(process.env.FACEBOOK_PIXEL_ID || '');
+  const envPixel = sanitizePixelId(process.env.FACEBOOK_PIXEL_ID || '');
+  const storedPixel = sanitizePixelId(store.pixel.pixelId || '');
+  const pixelId = storedPixel || envPixel;
   return {
-    enabled: Boolean(pixelId),
+    enabled: store.pixel.enabled,
     pixelId,
+    updatedAt: store.pixel.updatedAt,
   };
 }
 
@@ -283,11 +447,11 @@ export function getPublicGatewayPayload() {
   const cf = getEffectiveCashfree();
   const px = getEffectivePixel();
   const activeGateway: 'smbupi' | 'cashfree' =
-    smb.enabled && smb.configured
-      ? 'smbupi'
-      : cf.enabled && cf.configured
-        ? 'cashfree'
-        : 'smbupi';
+    cf.enabled && cf.configured
+      ? 'cashfree'
+      : smb.enabled && smb.configured
+        ? 'smbupi'
+        : 'cashfree';
 
   return {
     activeGateway,
@@ -298,6 +462,28 @@ export function getPublicGatewayPayload() {
     cashfreeEnv: cf.env,
     facebookPixelEnabled: Boolean(px.enabled && px.pixelId),
     facebookPixelId: px.enabled ? px.pixelId : '',
+  };
+}
+
+export function getAdminCashfreePayload() {
+  const cf = getEffectiveCashfree();
+  return {
+    enabled: store.cashfree.enabled,
+    appId: cf.appId,
+    hasSecretKey: Boolean(cf.secretKey),
+    env: cf.env,
+    updatedAt: store.cashfree.updatedAt,
+    lastVerifiedAt: store.cashfree.lastVerifiedAt,
+    lastVerifyStatus: store.cashfree.lastVerifyStatus,
+  };
+}
+
+export function getAdminPixelPayload() {
+  const px = getEffectivePixel();
+  return {
+    enabled: px.enabled,
+    pixelId: px.pixelId,
+    updatedAt: px.updatedAt,
   };
 }
 
@@ -669,7 +855,54 @@ function syncOrderStatus(order: StoredOrder, cashfreeStatus: string) {
   applyPaymentStatus(order, localPaymentStatus);
 }
 
-function computeAuthoritativeItems(
+async function resolveProductById(productId: string): Promise<CatalogProduct | undefined> {
+  const local = catalogMap.get(productId);
+  if (local) return local;
+  if (!FIREBASE_PROJECT_ID || !/^[a-zA-Z0-9_-]{1,80}$/.test(productId)) return undefined;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(FIREBASE_PROJECT_ID)}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/products/${encodeURIComponent(productId)}`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!resp.ok) return undefined;
+    const docJson = (await resp.json()) as {
+      fields?: Record<string, { stringValue?: string; integerValue?: string; doubleValue?: number; booleanValue?: boolean; arrayValue?: { values?: Array<{ stringValue?: string }> } }>;
+    };
+    const f = docJson.fields;
+    if (!f || f.hidden?.booleanValue) return undefined;
+    const price = Number(f.price?.integerValue ?? f.price?.doubleValue ?? 0);
+    const mrp = Number(f.mrp?.integerValue ?? f.mrp?.doubleValue ?? price);
+    if (!Number.isFinite(price) || price < 1) return undefined;
+    const images = (f.images?.arrayValue?.values || [])
+      .map((v) => String(v.stringValue || '').trim())
+      .filter(Boolean);
+    const resolved: CatalogProduct = {
+      id: String(f.id?.stringValue || productId),
+      title: String(f.title?.stringValue || 'KidsZoon Outfit'),
+      category: String(f.category?.stringValue || 'shirt-short'),
+      categoryLabel: String(f.categoryLabel?.stringValue || 'Shirt & Short'),
+      price,
+      mrp: Math.max(price, mrp),
+      images,
+      rating: 4.9,
+      reviewCount: 18,
+      bars: [88, 9, 2, 1, 0],
+      reviews: [],
+      sizes: ['1-2 Years', '2-3 Years', '3-4 Years', '4-5 Years', '5-6 Years', '6-7 Years'],
+      colors: [],
+      variants: [],
+      onHome: Boolean(f.onHome?.booleanValue),
+      homeOrder: 0,
+      catOrder: 0,
+      hidden: Boolean(f.hidden?.booleanValue),
+      isCustom: Boolean(f.isCustom?.booleanValue),
+    };
+    catalogMap.set(resolved.id, resolved);
+    return resolved;
+  } catch {
+    return undefined;
+  }
+}
+
+async function computeAuthoritativeItems(
   requestedItems: Array<{ productId: string; size?: string; color?: string; qty?: number }>
 ) {
   if (!Array.isArray(requestedItems) || requestedItems.length === 0 || requestedItems.length > 50) {
@@ -679,8 +912,8 @@ function computeAuthoritativeItems(
   const normalized: StoredOrderItem[] = [];
   for (const reqItem of requestedItems) {
     if (!reqItem || typeof reqItem.productId !== 'string') return null;
-    const prod = catalogMap.get(reqItem.productId);
-    if (!prod) return null;
+    const prod = await resolveProductById(reqItem.productId);
+    if (!prod || prod.hidden) return null;
     const qty = Math.max(1, Math.min(20, Math.floor(Number(reqItem.qty || 1))));
     const size =
       typeof reqItem.size === 'string' && reqItem.size.trim()
@@ -769,6 +1002,13 @@ let realtimeHooks: RealtimeHooks = {};
 
 export function registerRealtimeHooks(hooks: RealtimeHooks) {
   realtimeHooks = hooks;
+}
+
+function broadcastGatewayUpdate() {
+  const pub = getPublicGatewayPayload();
+  const adm = getAdminCashfreePayload();
+  const admPixel = getAdminPixelPayload();
+  realtimeHooks.onGatewayUpdated?.(pub, adm, admPixel);
 }
 
 function broadcastOrderEvent(
@@ -963,9 +1203,9 @@ export function createApiApp(): express.Express {
   });
 
   // Public Single Product Detail (full images, variants, reviews, description)
-  app.get('/api/products/:id', (req, res) => {
+  app.get('/api/products/:id', async (req, res) => {
     const id = req.params.id;
-    const prod = catalogMap.get(id);
+    const prod = await resolveProductById(id);
     if (!prod || prod.hidden) {
       res.status(404).json({ error: 'Product not found' });
       return;
@@ -974,7 +1214,36 @@ export function createApiApp(): express.Express {
     sendCachedJson(req, res, payload, 'public, max-age=60, stale-while-revalidate=300');
   });
 
-  // Authoritative Hosted Checkout (supports SMB UPI & Cashfree)
+  async function requireAdmin(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) {
+    const authHeader = req.headers.authorization || '';
+    const altHeader = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : altHeader;
+    if (!token) {
+      res.status(401).json({ error: 'Unauthorized: missing token' });
+      return;
+    }
+    const verified = await verifyAdminToken(token);
+    if (!verified) {
+      res.status(401).json({ error: 'Unauthorized: owner sign-in required' });
+      return;
+    }
+    (req as express.Request & { adminEmail?: string }).adminEmail = verified.email;
+    next();
+  }
+
+  function broadcastProductsUpdate() {
+    syncCatalogMap();
+    cachedSummaryCatalog = null;
+    cachedFullCatalog = null;
+    const visible = getEffectiveProducts().filter((p) => !p.hidden).map(toSummaryProduct);
+    realtimeHooks.onProductsUpdated?.(visible);
+  }
+
+  // Authoritative Hosted Checkout (prioritizes Cashfree; supports SMB UPI if explicitly chosen)
   app.post('/api/checkout/create-order', async (req, res) => {
     const smb = getEffectiveSmbUpi();
     const cf = getEffectiveCashfree();
@@ -984,20 +1253,19 @@ export function createApiApp(): express.Express {
       body.gateway === 'cashfree' ? 'cashfree' : body.gateway === 'smbupi' ? 'smbupi' : null;
 
     let selectedGateway: 'smbupi' | 'cashfree' | null = null;
-    if (requestedGw === 'smbupi') {
-      if (smb.enabled && smb.configured) selectedGateway = 'smbupi';
-    } else if (requestedGw === 'cashfree') {
+    if (requestedGw === 'cashfree') {
       if (cf.enabled && cf.configured) selectedGateway = 'cashfree';
-    } else {
+    } else if (requestedGw === 'smbupi') {
       if (smb.enabled && smb.configured) selectedGateway = 'smbupi';
-      else if (cf.enabled && cf.configured) selectedGateway = 'cashfree';
+    } else {
+      if (cf.enabled && cf.configured) selectedGateway = 'cashfree';
+      else if (smb.enabled && smb.configured) selectedGateway = 'smbupi';
     }
 
     if (!selectedGateway) {
       res.status(503).json({
         ok: false,
-        message:
-          'Online payment gateway is not configured on the server yet. Please set SMBUPI_API_KEY and SMBUPI_API_SECRET in environment secrets.',
+        message: 'Online payment is currently unavailable. Please try again shortly.',
       });
       return;
     }
@@ -1022,7 +1290,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const computed = computeAuthoritativeItems(body.items);
+    const computed = await computeAuthoritativeItems(body.items);
     if (!computed || computed.total < 1) {
       res.status(422).json({ ok: false, message: 'Cart is empty or invalid order total.' });
       return;
@@ -1272,20 +1540,24 @@ export function createApiApp(): express.Express {
       }
       const cf = getEffectiveCashfree();
       if (cf.enabled && cf.configured) {
-        const cfStatus = await verifyCashfreeOrder(orderRef);
-        if (cfStatus !== 'UNKNOWN' && cfStatus !== 'INVALID') {
+        const cfResp = await cashfreeRequest('GET', `/orders/${encodeURIComponent(orderRef)}`);
+        if (cfResp.ok) {
+          const cfStatus = String(cfResp.data.order_status || 'UNKNOWN').toUpperCase();
           const paymentStatus =
             cfStatus === 'PAID'
               ? 'PAID'
               : cfStatus === 'EXPIRED' || cfStatus === 'TERMINATED'
                 ? 'FAILED'
                 : 'PENDING';
+          const rawAmt = cfResp.data.order_amount;
+          const amount = rawAmt !== undefined && Number.isFinite(Number(rawAmt)) ? Number(rawAmt) : undefined;
           res.json({
             orderRef,
             gateway: 'cashfree',
             cfStatus,
             gatewayStatus: paymentStatus,
             paymentStatus,
+            amount,
           });
           return;
         }
@@ -1578,6 +1850,509 @@ export function createApiApp(): express.Express {
     saveStore(store);
     broadcastChatMessage(msg);
     res.json({ message: msg });
+  });
+
+  // Owner-Only Admin APIs (strictly authenticated via Firebase RS256 Google ID Token)
+  app.get('/api/admin/status', (_req, res) => {
+    res.json({
+      configured: true,
+      ownerOnly: true,
+    });
+  });
+
+  app.get('/api/admin/cashfree', requireAdmin, (_req, res) => {
+    res.json(getAdminCashfreePayload());
+  });
+
+  app.put('/api/admin/cashfree', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const appId = typeof body.appId === 'string' ? body.appId.trim() : store.cashfree.appId;
+    const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : '';
+    const envMode: 'sandbox' | 'production' =
+      body.env === 'sandbox' ? 'sandbox' : 'production';
+    const enabled = typeof body.enabled === 'boolean' ? body.enabled : store.cashfree.enabled;
+
+    if (enabled && !appId) {
+      res.status(400).json({ error: 'Public Key (App ID) is required when activating Cashfree.' });
+      return;
+    }
+
+    store.cashfree.appId = appId;
+    store.cashfree.env = envMode;
+    store.cashfree.envExplicit = true;
+    store.cashfree.enabled = enabled;
+    store.cashfree.updatedAt = new Date().toISOString();
+
+    if (secretKey) {
+      runtimeCashfreeSecret = secretKey;
+      store.cashfree.encryptedSecretKey = encryptText(secretKey);
+    }
+
+    saveStore(store);
+    broadcastGatewayUpdate();
+    ensurePendingSyncLoop();
+    res.json(getAdminCashfreePayload());
+  });
+
+  app.post('/api/admin/cashfree/test', requireAdmin, async (_req, res) => {
+    const cf = getEffectiveCashfree();
+    if (!cf.appId || !cf.secretKey) {
+      res.status(400).json({
+        ok: false,
+        error: 'Public Key (App ID) and Secret Key are required.',
+      });
+      return;
+    }
+
+    const probe = await cashfreeRequest('GET', '/orders/__KZ_PING_CHECK__');
+    store.cashfree.lastVerifiedAt = new Date().toISOString();
+    if (probe.status === 404 || probe.ok) {
+      store.cashfree.lastVerifyStatus = `Connected (${cf.env.toUpperCase()})`;
+      saveStore(store);
+      broadcastGatewayUpdate();
+      res.json({
+        ok: true,
+        status: cf.env,
+        message: `Cashfree ${cf.env.toUpperCase()} API Key & Secret Key verified!`,
+        settings: getAdminCashfreePayload(),
+      });
+      return;
+    }
+
+    store.cashfree.lastVerifyStatus = `Auth Failed (${probe.status || 'ERR'})`;
+    saveStore(store);
+    broadcastGatewayUpdate();
+    res.status(400).json({
+      ok: false,
+      error: probe.message || `Cashfree API rejected keys (HTTP ${probe.status})`,
+      settings: getAdminCashfreePayload(),
+    });
+  });
+
+  app.get('/api/admin/pixel', requireAdmin, (_req, res) => {
+    res.json(getAdminPixelPayload());
+  });
+
+  app.put('/api/admin/pixel', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const rawId = typeof body.pixelId === 'string' ? body.pixelId.trim() : store.pixel.pixelId;
+    const enabled = typeof body.enabled === 'boolean' ? body.enabled : store.pixel.enabled;
+
+    if (rawId && !/^\d{10,22}$/.test(rawId)) {
+      res.status(400).json({ error: 'Facebook Pixel ID must be a 10 to 22 digit number.' });
+      return;
+    }
+
+    store.pixel = {
+      enabled,
+      pixelId: rawId,
+      updatedAt: new Date().toISOString(),
+    };
+
+    saveStore(store);
+    broadcastGatewayUpdate();
+    res.json(getAdminPixelPayload());
+  });
+
+  app.get('/api/admin/orders', requireAdmin, (_req, res) => {
+    res.json({ orders: store.orders });
+  });
+
+  app.patch('/api/admin/orders/:id', requireAdmin, (req, res) => {
+    const id = req.params.id;
+    const nextStatus = typeof req.body?.status === 'string' ? req.body.status.trim() : '';
+    const allowedStatuses = [
+      'Awaiting Cashfree Payment',
+      'Awaiting UPI Payment',
+      'Confirmed · Preparing Shipment (Est. 3-5 days)',
+      'Packed · Ready for Pickup',
+      'Shipped · In Transit',
+      'Out for Delivery',
+      'Delivered',
+      'Cancelled',
+    ];
+    if (!allowedStatuses.includes(nextStatus)) {
+      res.status(400).json({ error: 'Invalid order status value' });
+      return;
+    }
+    const order = store.orders.find((o) => o.id === id || o.ref === id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    order.status = nextStatus;
+    order.updatedAt = new Date().toISOString();
+    saveStore(store);
+    broadcastOrderEvent('order:status_changed', order);
+    res.json({ order });
+  });
+
+  app.post('/api/admin/orders/:id/sync-payment', requireAdmin, async (req, res) => {
+    const id = req.params.id;
+    const order = store.orders.find((o) => o.id === id || o.ref === id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    const cfStatus = await verifyCashfreeOrder(order.ref);
+    if (cfStatus === 'UNKNOWN' || cfStatus === 'INVALID') {
+      res.status(502).json({ error: 'Could not sync with Cashfree API' });
+      return;
+    }
+    syncOrderStatus(order, cfStatus);
+    saveStore(store);
+    broadcastOrderEvent('payment:updated', order);
+    res.json({ order, cfStatus });
+  });
+
+  app.get('/api/admin/chats', requireAdmin, (_req, res) => {
+    res.json({ messages: store.chats });
+  });
+
+  app.post('/api/admin/chats/reply', requireAdmin, (req, res) => {
+    const phone = String(req.body?.phone || '').replace(/\D+/g, '').slice(-10);
+    const bodyText = String(req.body?.body || '').trim().slice(0, 1000);
+    if (!/^[6-9]\d{9}$/.test(phone) || !bodyText) {
+      res.status(400).json({ error: 'Valid phone and reply text required' });
+      return;
+    }
+    const existing = store.chats.find((m) => m.phone === phone);
+    const msg: StoredChatMsg = {
+      id: `chat_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      phone,
+      customerName: existing?.customerName || 'Shopper',
+      sender: 'admin',
+      body: bodyText,
+      createdAt: new Date().toISOString(),
+    };
+    store.chats.push(msg);
+    if (store.chats.length > 500) store.chats.splice(0, store.chats.length - 500);
+    saveStore(store);
+    broadcastChatMessage(msg);
+    res.json({ message: msg });
+  });
+
+  const CATEGORY_LABELS: Record<string, string> = {
+    'shirt-short': 'Shirt & Short',
+    'boys-sets': 'boys-sets',
+    'hoodie-set': 'Hoodie Set',
+    'girls-set': 'girls-set',
+  };
+
+  function isSafeImageUrl(url: string): boolean {
+    const u = url.trim();
+    return u.startsWith('/assets/') || /^https?:\/\//i.test(u);
+  }
+
+  app.get('/api/admin/products', requireAdmin, (_req, res) => {
+    res.json({ products: getEffectiveProducts() });
+  });
+
+  app.post('/api/admin/products', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+    const category =
+      typeof body.category === 'string' && CATEGORY_LABELS[body.category]
+        ? body.category
+        : 'shirt-short';
+    const price = Math.round(Number(body.price || 0));
+    const mrp = Math.max(price, Math.round(Number(body.mrp || price)));
+    const image = typeof body.image === 'string' ? body.image.trim() : '';
+    const onHome = typeof body.onHome === 'boolean' ? body.onHome : true;
+
+    if (title.length < 3 || price < 1 || !isSafeImageUrl(image)) {
+      res.status(400).json({
+        error: 'Valid title (min 3 chars), price (>= 1), and image URL (/assets/... or https://...) required.',
+      });
+      return;
+    }
+
+    const newProduct: CatalogProduct = {
+      id: `custom_${crypto.randomBytes(6).toString('hex')}`,
+      title,
+      category,
+      categoryLabel: CATEGORY_LABELS[category],
+      price,
+      mrp,
+      images: [image],
+      rating: 4.9,
+      reviewCount: 18,
+      bars: [88, 9, 2, 1, 0],
+      reviews: [
+        {
+          initial: 'A',
+          name: 'Ananya R.',
+          meta: 'Mumbai · 2 days ago',
+          stars: 5,
+          title: 'Lovely quality',
+          body: 'Soft fabric and vibrant finish. Kids loved wearing it right away.',
+        },
+      ],
+      sizes: [
+        '1-2 Years',
+        '2-3 Years',
+        '3-4 Years',
+        '4-5 Years',
+        '5-6 Years',
+        '6-7 Years',
+        '7-8 Years',
+      ],
+      colors: [],
+      variants: [],
+      descriptionBlocks: [
+        {
+          type: 'p',
+          text: 'Soft, breathable cotton-rich kids outfit crafted for all-day comfort and playful style.',
+        },
+      ],
+      onHome,
+      homeOrder: 0,
+      catOrder: 0,
+      hidden: false,
+      isCustom: true,
+    };
+
+    store.customProducts.unshift(newProduct);
+    saveStore(store);
+    broadcastProductsUpdate();
+    res.json({ product: newProduct });
+  });
+
+  app.patch('/api/admin/products/:id', requireAdmin, (req, res) => {
+    const id = req.params.id;
+    const all = getEffectiveProducts();
+    const target = all.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Product not found' });
+      return;
+    }
+
+    const body = req.body || {};
+    const patch: Partial<CatalogProduct> = { ...(store.productOverrides[id] || {}) };
+
+    if (typeof body.title === 'string' && body.title.trim().length >= 3) {
+      patch.title = body.title.trim().slice(0, 140);
+    }
+    if (typeof body.price === 'number' && Number.isFinite(body.price) && body.price >= 1) {
+      patch.price = Math.round(body.price);
+    }
+    if (typeof body.mrp === 'number' && Number.isFinite(body.mrp) && body.mrp >= 1) {
+      patch.mrp = Math.max(patch.price ?? target.price, Math.round(body.mrp));
+    }
+    if (typeof body.category === 'string' && CATEGORY_LABELS[body.category]) {
+      patch.category = body.category;
+      patch.categoryLabel = CATEGORY_LABELS[body.category];
+    }
+    if (typeof body.onHome === 'boolean') {
+      patch.onHome = body.onHome;
+    }
+    if (typeof body.hidden === 'boolean') {
+      patch.hidden = body.hidden;
+    }
+    if (typeof body.image === 'string' && body.image.trim() && isSafeImageUrl(body.image)) {
+      const rest = (target.images || []).slice(1);
+      patch.images = [body.image.trim(), ...rest];
+    }
+
+    store.productOverrides[id] = patch;
+    saveStore(store);
+    broadcastProductsUpdate();
+
+    const updated = getEffectiveProducts().find((p) => p.id === id);
+    res.json({ product: updated });
+  });
+
+  app.delete('/api/admin/products/:id', requireAdmin, (req, res) => {
+    const id = req.params.id;
+    const customIdx = store.customProducts.findIndex((p) => p.id === id);
+    if (customIdx !== -1) {
+      store.customProducts.splice(customIdx, 1);
+      delete store.productOverrides[id];
+    } else {
+      delete store.productOverrides[id];
+    }
+    saveStore(store);
+    broadcastProductsUpdate();
+    res.json({ ok: true });
+  });
+
+  const HOSTINGER_EXPORT_DIR = path.resolve(process.cwd(), 'hostinger-export');
+  const ALLOWED_EXPORT_FILES: Record<'zip' | 'sql' | 'readme', string> = {
+    zip: 'kidszoon-hostinger.zip',
+    sql: 'kidszoon_database.sql',
+    readme: 'README_HOSTINGER.txt',
+  };
+
+  function resolveExportFile(filename: string): string | null {
+    const resolved = path.resolve(HOSTINGER_EXPORT_DIR, filename);
+    if (!resolved.startsWith(HOSTINGER_EXPORT_DIR + path.sep)) return null;
+    return resolved;
+  }
+
+  app.get('/api/admin/export/status', requireAdmin, (_req, res) => {
+    const zipPath = resolveExportFile(ALLOWED_EXPORT_FILES.zip);
+    const sqlPath = resolveExportFile(ALLOWED_EXPORT_FILES.sql);
+    const readmePath = resolveExportFile(ALLOWED_EXPORT_FILES.readme);
+    const zipStat = zipPath && fs.existsSync(zipPath) ? fs.statSync(zipPath) : null;
+    const sqlStat = sqlPath && fs.existsSync(sqlPath) ? fs.statSync(sqlPath) : null;
+    const readmeStat = readmePath && fs.existsSync(readmePath) ? fs.statSync(readmePath) : null;
+    res.json({
+      zipReady: Boolean(zipStat),
+      zipSizeBytes: zipStat ? zipStat.size : 0,
+      sqlReady: Boolean(sqlStat),
+      sqlSizeBytes: sqlStat ? sqlStat.size : 0,
+      readmeReady: Boolean(readmeStat),
+      readmeSizeBytes: readmeStat ? readmeStat.size : 0,
+    });
+  });
+
+  app.get('/api/admin/export/:kind', requireAdmin, (req, res) => {
+    const kind = String(req.params.kind || '').toLowerCase();
+    if (kind !== 'zip' && kind !== 'sql' && kind !== 'readme') {
+      res.status(404).json({ error: 'Invalid export type' });
+      return;
+    }
+    const filename = ALLOWED_EXPORT_FILES[kind];
+    const resolved = resolveExportFile(filename);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Hostinger export file is not built yet.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.sendFile(resolved);
+  });
+
+  function toPhpSingleQuoted(val: string): string {
+    const clean = String(val ?? '').replace(/[\0\r\n]/g, '');
+    return "'" + clean.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
+  }
+
+  app.post('/api/admin/export/custom-zip', requireAdmin, (req, res) => {
+    const publicHtmlDir = path.resolve(HOSTINGER_EXPORT_DIR, 'public_html');
+    if (!fs.existsSync(publicHtmlDir)) {
+      res.status(404).json({ error: 'Hostinger base package is not built yet.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const dbHost = typeof body.dbHost === 'string' && body.dbHost.trim() ? body.dbHost.trim() : 'localhost';
+    const dbPort = typeof body.dbPort === 'string' && /^\d{2,5}$/.test(body.dbPort.trim()) ? body.dbPort.trim() : '3306';
+    const dbName = typeof body.dbName === 'string' ? body.dbName.trim() : '';
+    const dbUser = typeof body.dbUser === 'string' ? body.dbUser.trim() : '';
+    const dbPass = typeof body.dbPass === 'string' ? body.dbPass : '';
+
+    if (!dbName || !dbUser || !dbPass) {
+      res.status(400).json({ error: 'MySQL Database Name, Username, and Password are required.' });
+      return;
+    }
+
+    const rawUrl = typeof body.appUrl === 'string' ? body.appUrl.trim().replace(/\/+$/, '') : '';
+    const appUrl = rawUrl && /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
+
+    const savedCf = getEffectiveCashfree();
+    const cfAppId =
+      typeof body.cashfreeAppId === 'string' && body.cashfreeAppId.trim()
+        ? body.cashfreeAppId.trim()
+        : savedCf.appId;
+    const cfSecret =
+      typeof body.cashfreeSecretKey === 'string' && body.cashfreeSecretKey.trim()
+        ? body.cashfreeSecretKey.trim()
+        : savedCf.secretKey;
+    const cfEnv =
+      body.cashfreeEnv === 'sandbox'
+        ? 'sandbox'
+        : body.cashfreeEnv === 'production'
+          ? 'production'
+          : savedCf.env;
+
+    const savedPx = getEffectivePixel();
+    const pixelId = sanitizePixelId(
+      typeof body.facebookPixelId === 'string' && body.facebookPixelId.trim()
+        ? body.facebookPixelId.trim()
+        : savedPx.pixelId
+    );
+
+    const encKey = crypto.randomBytes(32).toString('hex');
+    const configPhp = [
+      '<?php',
+      '/**',
+      ' * KidsZoon Hostinger Ready-to-Run Configuration',
+      ' * Direct HTTP access is blocked by .htaccess.',
+      ' */',
+      'return [',
+      `    'DB_HOST' => ${toPhpSingleQuoted(dbHost)},`,
+      `    'DB_PORT' => ${toPhpSingleQuoted(dbPort)},`,
+      `    'DB_NAME' => ${toPhpSingleQuoted(dbName)},`,
+      `    'DB_USER' => ${toPhpSingleQuoted(dbUser)},`,
+      `    'DB_PASS' => ${toPhpSingleQuoted(dbPass)},`,
+      `    'APP_URL' => ${toPhpSingleQuoted(appUrl)},`,
+      `    'APP_ENC_KEY' => ${toPhpSingleQuoted(encKey)},`,
+      `    'OWNER_ADMIN_EMAIL' => ${toPhpSingleQuoted(OWNER_ADMIN_EMAIL)},`,
+      `    'FIREBASE_PROJECT_ID' => ${toPhpSingleQuoted(FIREBASE_PROJECT_ID)},`,
+      `    'CASHFREE_APP_ID' => ${toPhpSingleQuoted(cfAppId)},`,
+      `    'CASHFREE_SECRET_KEY' => ${toPhpSingleQuoted(cfSecret)},`,
+      `    'CASHFREE_ENV' => ${toPhpSingleQuoted(cfEnv)},`,
+      "    'SMBUPI_API_KEY' => '',",
+      "    'SMBUPI_API_SECRET' => '',",
+      "    'SMBUPI_WEBHOOK_SECRET' => '',",
+      `    'FACEBOOK_PIXEL_ID' => ${toPhpSingleQuoted(pixelId)},`,
+      '];',
+      '',
+    ].join('\n');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kz-hostinger-'));
+    const tmpStage = path.join(tmpRoot, 'public_html');
+    const tmpZip = path.join(tmpRoot, 'kidszoon-hostinger-ready.zip');
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    try {
+      fs.cpSync(publicHtmlDir, tmpStage, { recursive: true });
+      fs.writeFileSync(path.join(tmpStage, 'api', 'config.php'), configPhp, 'utf8');
+
+      const pyZipper = [
+        'import os, sys, zipfile',
+        'src_dir, out_zip = sys.argv[1], sys.argv[2]',
+        'with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:',
+        '    for root, dirs, files in os.walk(src_dir):',
+        '        dirs.sort()',
+        '        files.sort()',
+        '        for f in files:',
+        '            full = os.path.join(root, f)',
+        '            rel = os.path.relpath(full, src_dir)',
+        '            zf.write(full, rel)',
+      ].join('\n');
+
+      execFileSync('python3', ['-c', pyZipper, tmpStage, tmpZip]);
+      const stat = fs.statSync(tmpZip);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', 'attachment; filename="kidszoon-hostinger-ready.zip"');
+
+      const stream = fs.createReadStream(tmpZip);
+      stream.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', cleanup);
+      stream.pipe(res);
+    } catch {
+      cleanup();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Could not generate Hostinger ready ZIP.' });
+      }
+    }
   });
 
   return app;

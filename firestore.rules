@@ -1,0 +1,375 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'kidezonewestyle1@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidStoreSetting(data) {
+      return data.keys().hasAll([
+          'cashfreeEnabled',
+          'cashfreeEnv',
+          'facebookPixelEnabled',
+          'facebookPixelId',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'cashfreeEnabled',
+          'cashfreeEnv',
+          'facebookPixelEnabled',
+          'facebookPixelId',
+          'updatedAt'
+        ]) &&
+        data.cashfreeEnabled is bool &&
+        data.cashfreeEnv is string &&
+        (data.cashfreeEnv == 'production' || data.cashfreeEnv == 'sandbox') &&
+        data.facebookPixelEnabled is bool &&
+        data.facebookPixelId is string &&
+        data.facebookPixelId.size() <= 22 &&
+        data.facebookPixelId.matches('^(\\d{10,22})?$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+          'id',
+          'title',
+          'category',
+          'categoryLabel',
+          'price',
+          'mrp',
+          'images',
+          'onHome',
+          'hidden',
+          'isCustom',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'title',
+          'category',
+          'categoryLabel',
+          'price',
+          'mrp',
+          'images',
+          'onHome',
+          'hidden',
+          'isCustom',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 80 &&
+        data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string &&
+        data.title.size() >= 3 &&
+        data.title.size() <= 140 &&
+        data.category is string &&
+        data.category.size() <= 40 &&
+        data.category in ['shirt-short', 'boys-sets', 'hoodie-set', 'girls-set'] &&
+        data.categoryLabel is string &&
+        data.categoryLabel.size() >= 1 &&
+        data.categoryLabel.size() <= 40 &&
+        data.price is number &&
+        data.price >= 1 &&
+        data.mrp is number &&
+        data.mrp >= data.price &&
+        data.images is list &&
+        data.images.size() >= 1 &&
+        data.images.size() <= 10 &&
+        data.images[0] is string &&
+        data.images[0].size() <= 500 &&
+        data.images[0].matches('^(/assets/|https?://).*') &&
+        data.onHome is bool &&
+        data.hidden is bool &&
+        data.isCustom is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminOrder(data) {
+      return data.keys().hasAll([
+          'id',
+          'ref',
+          'date',
+          'status',
+          'paymentStatus',
+          'paymentMethod',
+          'subtotal',
+          'discount',
+          'total',
+          'customerName',
+          'customerMobile',
+          'customerCity',
+          'customerState',
+          'customerPin',
+          'itemsSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'ref',
+          'date',
+          'status',
+          'paymentStatus',
+          'paymentMethod',
+          'subtotal',
+          'discount',
+          'total',
+          'customerName',
+          'customerMobile',
+          'customerCity',
+          'customerState',
+          'customerPin',
+          'itemsSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 80 &&
+        data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ref is string &&
+        data.ref.size() >= 3 &&
+        data.ref.size() <= 50 &&
+        data.ref.matches('^[A-Za-z0-9_\\-]+$') &&
+        data.date is string &&
+        data.date.size() <= 40 &&
+        data.status is string &&
+        data.status.size() >= 1 &&
+        data.status.size() <= 100 &&
+        data.paymentStatus is string &&
+        data.paymentStatus in ['PENDING', 'PAID', 'FAILED'] &&
+        data.paymentMethod is string &&
+        data.paymentMethod.size() <= 40 &&
+        data.subtotal is number &&
+        data.subtotal >= 0 &&
+        data.discount is number &&
+        data.discount >= 0 &&
+        data.total is number &&
+        data.total >= 1 &&
+        data.customerName is string &&
+        data.customerName.size() <= 120 &&
+        data.customerMobile is string &&
+        data.customerMobile.size() <= 10 &&
+        (data.customerMobile == '' || data.customerMobile.matches('^[6-9]\\d{9}$')) &&
+        data.customerCity is string &&
+        data.customerCity.size() <= 80 &&
+        data.customerState is string &&
+        data.customerState.size() <= 80 &&
+        data.customerPin is string &&
+        data.customerPin.size() <= 6 &&
+        (data.customerPin == '' || data.customerPin.matches('^[1-9]\\d{5}$')) &&
+        data.itemsSummary is string &&
+        data.itemsSummary.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserOrder(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'ref',
+          'date',
+          'status',
+          'paymentStatus',
+          'paymentMethod',
+          'total',
+          'itemsSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'ref',
+          'date',
+          'status',
+          'paymentStatus',
+          'paymentMethod',
+          'total',
+          'itemsSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ref is string &&
+        data.ref.size() >= 3 &&
+        data.ref.size() <= 50 &&
+        data.ref.matches('^[A-Za-z0-9_\\-]+$') &&
+        data.date is string &&
+        data.date.size() <= 40 &&
+        data.status is string &&
+        data.status.size() >= 1 &&
+        data.status.size() <= 100 &&
+        data.paymentStatus is string &&
+        data.paymentStatus in ['PENDING', 'PAID', 'FAILED'] &&
+        data.paymentMethod is string &&
+        data.paymentMethod.size() <= 40 &&
+        data.total is number &&
+        data.total >= 1 &&
+        data.itemsSummary is string &&
+        data.itemsSummary.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Public storefront settings ('public' document only; zero secrets/PII)
+    match /storeSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'public';
+      allow list: if false;
+      allow create: if isAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'public' &&
+        isValidStoreSetting(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'public' &&
+        isValidStoreSetting(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'cashfreeEnabled',
+          'cashfreeEnv',
+          'facebookPixelEnabled',
+          'facebookPixelId',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Storefront live catalog products (public read, strict admin-only mutations)
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isAdmin() &&
+        isValidId(productId) &&
+        isValidProduct(incoming()) &&
+        incoming().id == productId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(productId) &&
+        isValidProduct(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'category',
+          'categoryLabel',
+          'price',
+          'mrp',
+          'images',
+          'onHome',
+          'hidden',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // Admin RBAC records (self-read only; immutable from client)
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    // Owner-only real-time order ledger
+    match /adminOrders/{orderRef} {
+      allow get: if isAdmin() && isValidId(orderRef);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(orderRef) &&
+        isValidAdminOrder(incoming()) &&
+        incoming().ref == orderRef &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(orderRef) &&
+        isValidAdminOrder(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ref == existing().ref &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'paymentStatus',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(orderRef);
+    }
+
+    // Authenticated customer's private order history
+    match /users/{userId}/orders/{orderRef} {
+      allow get: if isValidId(userId) &&
+        isValidId(orderRef) &&
+        (isAdmin() || (isOwner(userId) && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isOwner(userId) && resource.data.ownerId == request.auth.uid);
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidId(orderRef) &&
+        isValidUserOrder(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().ref == orderRef &&
+        incoming().paymentStatus == 'PENDING' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(userId) &&
+        isValidId(orderRef) &&
+        isValidUserOrder(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().ref == existing().ref &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'paymentStatus',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

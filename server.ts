@@ -5,12 +5,16 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   createApiApp,
   ensurePendingSyncLoop,
+  getAdminCashfreePayload,
+  getAdminPixelPayload,
   getPublicGatewayPayload,
   registerRealtimeHooks,
+  verifyAdminToken,
 } from './apiApp.ts';
 
 interface RealtimeSocket {
   ws: WebSocket;
+  isAdmin: boolean;
   orderRefs: Set<string>;
   chatPhones: Set<string>;
 }
@@ -25,21 +29,25 @@ function sendWs(ws: WebSocket, event: string, data: unknown) {
 }
 
 registerRealtimeHooks({
-  onGatewayUpdated(pub) {
+  onGatewayUpdated(pub, adm, admPixel) {
     for (const c of clients) {
       sendWs(c.ws, 'gateway:updated', pub);
+      if (c.isAdmin) {
+        sendWs(c.ws, 'admin:cashfree_updated', adm);
+        sendWs(c.ws, 'admin:pixel_updated', admPixel);
+      }
     }
   },
   onOrderEvent(event, order) {
     for (const c of clients) {
-      if (c.orderRefs.has(order.ref)) {
+      if (c.isAdmin || c.orderRefs.has(order.ref)) {
         sendWs(c.ws, event, order);
       }
     }
   },
   onChatMessage(msg) {
     for (const c of clients) {
-      if (c.chatPhones.has(msg.phone)) {
+      if (c.isAdmin || c.chatPhones.has(msg.phone)) {
         sendWs(c.ws, 'chat:message', msg);
       }
     }
@@ -60,6 +68,7 @@ async function startServer() {
   wss.on('connection', (ws) => {
     const client: RealtimeSocket = {
       ws,
+      isAdmin: false,
       orderRefs: new Set<string>(),
       chatPhones: new Set<string>(),
     };
@@ -67,10 +76,17 @@ async function startServer() {
 
     sendWs(ws, 'gateway:updated', getPublicGatewayPayload());
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       try {
         const msg = JSON.parse(String(raw));
-        if (msg?.type === 'subscribe:order' && typeof msg.orderRef === 'string') {
+        if (msg?.type === 'auth:admin' && typeof msg.token === 'string') {
+          const ok = await verifyAdminToken(msg.token);
+          if (ok) {
+            client.isAdmin = true;
+            sendWs(ws, 'admin:cashfree_updated', getAdminCashfreePayload());
+            sendWs(ws, 'admin:pixel_updated', getAdminPixelPayload());
+          }
+        } else if (msg?.type === 'subscribe:order' && typeof msg.orderRef === 'string') {
           client.orderRefs.add(msg.orderRef.trim());
         } else if (msg?.type === 'subscribe:chat' && typeof msg.phone === 'string') {
           const clean = msg.phone.replace(/\D+/g, '').slice(-10);

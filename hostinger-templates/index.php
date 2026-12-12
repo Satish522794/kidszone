@@ -1,0 +1,1577 @@
+<?php
+declare(strict_types=1);
+
+/**
+ * KidsZoon Hostinger PHP 8 + MySQL Backend Router
+ * Handles all /api/* requests for storefront checkout, Cashfree, SMB UPI,
+ * live products, customer support chat, and owner-only Admin endpoints.
+ */
+
+header('Content-Type: application/json; charset=utf-8');
+header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store, no-cache, must-revalidate');
+header('X-LiteSpeed-Cache-Control: no-cache');
+
+// Strict CORS: allow same-origin only (no wildcard CORS on authenticated/API endpoints)
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+$host = $_SERVER['HTTP_HOST'] ?? '';
+if ($origin !== '' && $host !== '') {
+    $parsedOrigin = parse_url($origin);
+    $originHost = ($parsedOrigin['host'] ?? '') . (isset($parsedOrigin['port']) ? ':' . $parsedOrigin['port'] : '');
+    if (strcasecmp($originHost, $host) === 0) {
+        header('Access-Control-Allow-Origin: ' . $origin);
+        header('Vary: Origin');
+        header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token');
+        header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    }
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+const CASHFREE_VERIFY_API_VERSION = '2025-01-01';
+const CASHFREE_CREATE_API_VERSION = '2022-01-01';
+
+$configPath = __DIR__ . '/config.php';
+if (!is_file($configPath)) {
+    http_response_code(503);
+    echo json_encode([
+        'ok' => false,
+        'error' => 'Backend config.php is missing. Copy api/config.example.php to api/config.php and fill in your Hostinger MySQL & Cashfree credentials.',
+    ]);
+    exit;
+}
+
+$cfg = require $configPath;
+if (!is_array($cfg)) {
+    http_response_code(500);
+    echo json_encode(['ok' => false, 'error' => 'Invalid api/config.php format.']);
+    exit;
+}
+
+function sendJson(int $code, array $payload): void
+{
+    http_response_code($code);
+    echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function getDb(array $cfg): PDO
+{
+    static $pdo = null;
+    if ($pdo instanceof PDO) {
+        return $pdo;
+    }
+    $host = trim((string)($cfg['DB_HOST'] ?? 'localhost'));
+    $port = trim((string)($cfg['DB_PORT'] ?? '3306'));
+    $name = trim((string)($cfg['DB_NAME'] ?? ''));
+    $user = trim((string)($cfg['DB_USER'] ?? ''));
+    $pass = (string)($cfg['DB_PASS'] ?? '');
+
+    if ($name === '' || $name === 'YOUR_HOSTINGER_DB_NAME' || $user === '') {
+        sendJson(503, ['ok' => false, 'error' => 'Database credentials are not configured in api/config.php.']);
+    }
+
+    $dsn = "mysql:host={$host};port={$port};dbname={$name};charset=utf8mb4";
+    try {
+        $pdo = new PDO($dsn, $user, $pass, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+    } catch (Throwable $e) {
+        sendJson(503, ['ok' => false, 'error' => 'Could not connect to MySQL database.']);
+    }
+    return $pdo;
+}
+
+function getRawBody(): string
+{
+    static $raw = null;
+    if ($raw === null) {
+        $input = file_get_contents('php://input');
+        $raw = $input === false ? '' : $input;
+    }
+    return $raw;
+}
+
+function getJsonBody(): array
+{
+    $raw = getRawBody();
+    if ($raw === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function getEncKeyBytes(array $cfg): string
+{
+    $secret = (string)($cfg['APP_ENC_KEY'] ?? '');
+    if ($secret === '' || $secret === 'CHANGE_ME_TO_A_RANDOM_64_CHAR_HEX_STRING') {
+        $secret = (string)($cfg['DB_PASS'] ?? '') . '|' . (string)($cfg['FIREBASE_PROJECT_ID'] ?? 'kidszoon');
+    }
+    return hash('sha256', $secret, true);
+}
+
+function encryptSecret(string $plain, array $cfg): string
+{
+    if ($plain === '') {
+        return '';
+    }
+    $key = getEncKeyBytes($cfg);
+    $iv = random_bytes(12);
+    $tag = '';
+    $cipher = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+    if ($cipher === false) {
+        return '';
+    }
+    return bin2hex($iv) . ':' . bin2hex($tag) . ':' . bin2hex($cipher);
+}
+
+function decryptSecret(string $payload, array $cfg): string
+{
+    if ($payload === '') {
+        return '';
+    }
+    $parts = explode(':', $payload);
+    if (count($parts) !== 3) {
+        return '';
+    }
+    [$ivHex, $tagHex, $dataHex] = $parts;
+    $iv = @hex2bin($ivHex);
+    $tag = @hex2bin($tagHex);
+    $cipher = @hex2bin($dataHex);
+    if ($iv === false || $tag === false || $cipher === false) {
+        return '';
+    }
+    $key = getEncKeyBytes($cfg);
+    $plain = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+    return $plain === false ? '' : $plain;
+}
+
+function base64UrlDecode(string $str): string
+{
+    $rem = strlen($str) % 4;
+    if ($rem > 0) {
+        $str .= str_repeat('=', 4 - $rem);
+    }
+    $decoded = base64_decode(strtr($str, '-_', '+/'), true);
+    return $decoded === false ? '' : $decoded;
+}
+
+function getAuthorizationHeader(): string
+{
+    $candidates = [
+        $_SERVER['HTTP_AUTHORIZATION'] ?? '',
+        $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '',
+    ];
+    if (function_exists('apache_request_headers')) {
+        $hdrs = apache_request_headers();
+        if (is_array($hdrs)) {
+            foreach ($hdrs as $k => $v) {
+                if (strcasecmp((string)$k, 'Authorization') === 0) {
+                    $candidates[] = (string)$v;
+                }
+            }
+        }
+    }
+    foreach ($candidates as $val) {
+        $val = trim((string)$val);
+        if ($val !== '') {
+            return $val;
+        }
+    }
+    return '';
+}
+
+function getGooglePublicCerts(bool $forceRefresh = false): array
+{
+    $cacheFile = rtrim(sys_get_temp_dir(), '/\\') . '/kz_google_certs_cache.json';
+    if (!$forceRefresh && is_file($cacheFile)) {
+        $raw = @file_get_contents($cacheFile);
+        $cached = $raw ? json_decode($raw, true) : null;
+        if (is_array($cached) && ($cached['expiresAt'] ?? 0) > time() && !empty($cached['certs'])) {
+            return $cached['certs'];
+        }
+    }
+
+    $ch = curl_init('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 8,
+        CURLOPT_FOLLOWLOCATION => false,
+    ]);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($status !== 200 || !is_string($body)) {
+        return [];
+    }
+    $certs = json_decode($body, true);
+    if (!is_array($certs)) {
+        return [];
+    }
+    @file_put_contents($cacheFile, json_encode([
+        'expiresAt' => time() + 3600,
+        'certs' => $certs,
+    ]));
+    return $certs;
+}
+
+function verifyAdminToken(string $token, array $cfg): ?array
+{
+    $projectId = trim((string)($cfg['FIREBASE_PROJECT_ID'] ?? ''));
+    $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
+    if ($token === '' || $projectId === '') {
+        return null;
+    }
+
+    $parts = explode('.', $token);
+    if (count($parts) !== 3) {
+        return null;
+    }
+    [$headerB64, $payloadB64, $sigB64] = $parts;
+    $header = json_decode(base64UrlDecode($headerB64), true);
+    $payload = json_decode(base64UrlDecode($payloadB64), true);
+    $sig = base64UrlDecode($sigB64);
+
+    if (!is_array($header) || !is_array($payload) || $sig === '') {
+        return null;
+    }
+    if (($header['alg'] ?? '') !== 'RS256' || empty($header['kid'])) {
+        return null;
+    }
+
+    $now = time();
+    if (
+        ($payload['aud'] ?? '') !== $projectId ||
+        ($payload['iss'] ?? '') !== "https://securetoken.google.com/{$projectId}" ||
+        empty($payload['sub']) ||
+        !isset($payload['exp']) ||
+        ((int)$payload['exp'] + 120) <= $now
+    ) {
+        return null;
+    }
+
+    $email = strtolower(trim((string)($payload['email'] ?? '')));
+    $isGoogleProvider = (($payload['firebase']['sign_in_provider'] ?? '') === 'google.com');
+    if ((empty($payload['email_verified']) && !$isGoogleProvider) || $email === '' || !hash_equals($ownerEmail, $email)) {
+        return null;
+    }
+
+    $certs = getGooglePublicCerts(false);
+    $certPem = $certs[(string)$header['kid']] ?? '';
+    if (!is_string($certPem) || $certPem === '') {
+        $certs = getGooglePublicCerts(true);
+        $certPem = $certs[(string)$header['kid']] ?? '';
+    }
+    if (!is_string($certPem) || $certPem === '') {
+        return null;
+    }
+
+    $pubKey = openssl_pkey_get_public($certPem);
+    if ($pubKey === false) {
+        return null;
+    }
+    $ok = openssl_verify("{$headerB64}.{$payloadB64}", $sig, $pubKey, OPENSSL_ALGO_SHA256);
+    if ($ok !== 1) {
+        return null;
+    }
+
+    return ['email' => $email];
+}
+
+function requireAdmin(array $cfg): array
+{
+    $hdr = getAuthorizationHeader();
+    $token = '';
+    if (stripos($hdr, 'Bearer ') === 0) {
+        $token = trim(substr($hdr, 7));
+    } elseif (!empty($_SERVER['HTTP_X_ADMIN_TOKEN'])) {
+        $token = trim((string)$_SERVER['HTTP_X_ADMIN_TOKEN']);
+    }
+    if ($token === '') {
+        sendJson(401, ['error' => 'Unauthorized: missing token']);
+    }
+    $verified = verifyAdminToken($token, $cfg);
+    if ($verified === null) {
+        sendJson(401, ['error' => 'Unauthorized: owner sign-in required']);
+    }
+    return $verified;
+}
+
+function getSettingsRow(PDO $pdo): array
+{
+    $stmt = $pdo->query('SELECT * FROM store_settings WHERE id = 1 LIMIT 1');
+    $row = $stmt->fetch();
+    if (!$row) {
+        $pdo->exec("INSERT IGNORE INTO store_settings (id, active_gateway, cashfree_enabled, cashfree_env) VALUES (1, 'cashfree', 1, 'production')");
+        $stmt = $pdo->query('SELECT * FROM store_settings WHERE id = 1 LIMIT 1');
+        $row = $stmt->fetch() ?: [];
+    }
+    return $row;
+}
+
+function getEffectiveCashfree(PDO $pdo, array $cfg): array
+{
+    $row = getSettingsRow($pdo);
+    $dbAppId = trim((string)($row['cashfree_app_id'] ?? ''));
+    $dbSecret = decryptSecret((string)($row['cashfree_secret_enc'] ?? ''), $cfg);
+    $envAppId = trim((string)($cfg['CASHFREE_APP_ID'] ?? ''));
+    $envSecret = trim((string)($cfg['CASHFREE_SECRET_KEY'] ?? ''));
+
+    $appId = $dbAppId !== '' ? $dbAppId : $envAppId;
+    $secretKey = $dbSecret !== '' ? $dbSecret : $envSecret;
+
+    $envMode = ((string)($row['cashfree_env'] ?? '')) === 'sandbox' ? 'sandbox' : 'production';
+    if (strpos($secretKey, 'cfsk_ma_prod_') === 0) {
+        $envMode = 'production';
+    } elseif (strpos($secretKey, 'cfsk_ma_test_') === 0) {
+        $envMode = 'sandbox';
+    } elseif (trim((string)($cfg['CASHFREE_ENV'] ?? '')) === 'sandbox' && $dbAppId === '') {
+        $envMode = 'sandbox';
+    }
+
+    return [
+        'enabled' => (bool)((int)($row['cashfree_enabled'] ?? 1)),
+        'configured' => $appId !== '' && $secretKey !== '',
+        'appId' => $appId,
+        'secretKey' => $secretKey,
+        'hasSecretKey' => $secretKey !== '',
+        'env' => $envMode,
+        'baseUrl' => $envMode === 'sandbox' ? 'https://sandbox.cashfree.com/pg' : 'https://api.cashfree.com/pg',
+        'updatedAt' => (string)($row['updated_at'] ?? ''),
+        'lastVerifiedAt' => $row['cashfree_last_verified_at'] ?? null,
+        'lastVerifyStatus' => (string)($row['cashfree_last_verify_status'] ?? ''),
+    ];
+}
+
+function getEffectiveSmbUpi(array $cfg): array
+{
+    $apiKey = trim((string)($cfg['SMBUPI_API_KEY'] ?? ''));
+    $apiSecret = trim((string)($cfg['SMBUPI_API_SECRET'] ?? ''));
+    $webhookSecret = trim((string)($cfg['SMBUPI_WEBHOOK_SECRET'] ?? '')) ?: $apiSecret;
+    $configured = $apiKey !== '' && $apiSecret !== '';
+    return [
+        'enabled' => $configured,
+        'configured' => $configured,
+        'apiKey' => $apiKey,
+        'apiSecret' => $apiSecret,
+        'webhookSecret' => $webhookSecret,
+        'baseUrl' => 'https://smbupi.com/api',
+    ];
+}
+
+function sanitizePixelId(string $raw): string
+{
+    $trimmed = trim($raw);
+    return preg_match('/^\d{10,22}$/', $trimmed) ? $trimmed : '';
+}
+
+function getEffectivePixel(PDO $pdo, array $cfg): array
+{
+    $row = getSettingsRow($pdo);
+    $dbPixel = sanitizePixelId((string)($row['facebook_pixel_id'] ?? ''));
+    $envPixel = sanitizePixelId((string)($cfg['FACEBOOK_PIXEL_ID'] ?? ''));
+    $pixelId = $dbPixel !== '' ? $dbPixel : $envPixel;
+    $enabled = (bool)((int)($row['facebook_pixel_enabled'] ?? 0));
+    return [
+        'enabled' => $enabled,
+        'pixelId' => $pixelId,
+        'updatedAt' => (string)($row['updated_at'] ?? ''),
+    ];
+}
+
+function getPublicGatewayPayload(PDO $pdo, array $cfg): array
+{
+    $cf = getEffectiveCashfree($pdo, $cfg);
+    $smb = getEffectiveSmbUpi($cfg);
+    $px = getEffectivePixel($pdo, $cfg);
+
+    $active = ($cf['enabled'] && $cf['configured'])
+        ? 'cashfree'
+        : (($smb['enabled'] && $smb['configured']) ? 'smbupi' : 'cashfree');
+
+    return [
+        'activeGateway' => $active,
+        'smbupiEnabled' => $smb['enabled'],
+        'smbupiConfigured' => $smb['configured'],
+        'cashfreeEnabled' => $cf['enabled'],
+        'cashfreeConfigured' => $cf['configured'],
+        'cashfreeEnv' => $cf['env'],
+        'facebookPixelEnabled' => $px['enabled'] && $px['pixelId'] !== '',
+        'facebookPixelId' => $px['enabled'] ? $px['pixelId'] : '',
+    ];
+}
+
+function validOrderId(string $id): bool
+{
+    return (bool)preg_match('/^[A-Za-z0-9_-]{3,50}$/', $id);
+}
+
+function cashfreeRequest(PDO $pdo, array $cfg, string $method, string $apiPath, ?array $payload = null, ?string $apiVersion = null): array
+{
+    $cf = getEffectiveCashfree($pdo, $cfg);
+    if (!$cf['configured']) {
+        return ['ok' => false, 'status' => 503, 'message' => 'Cashfree credentials are not configured.', 'data' => []];
+    }
+
+    $url = $cf['baseUrl'] . '/' . ltrim($apiPath, '/');
+    $ch = curl_init($url);
+    $headers = [
+        'Accept: application/json',
+        'Content-Type: application/json',
+        'x-client-id: ' . $cf['appId'],
+        'x-client-secret: ' . $cf['secretKey'],
+        'x-api-version: ' . ($apiVersion ?? CASHFREE_VERIFY_API_VERSION),
+        'x-request-id: kz_' . bin2hex(random_bytes(8)),
+    ];
+
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_TIMEOUT => 30,
+    ]);
+    if ($method !== 'GET') {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload ?? new stdClass()));
+    }
+
+    $text = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if (!is_string($text)) {
+        return ['ok' => false, 'status' => 502, 'message' => 'Unable to connect to Cashfree.', 'data' => []];
+    }
+    $json = json_decode($text, true);
+    if (!is_array($json)) {
+        $json = ['message' => $text];
+    }
+    if ($status < 200 || $status >= 300) {
+        return [
+            'ok' => false,
+            'status' => $status ?: 502,
+            'message' => !empty($json['message']) ? (string)$json['message'] : 'Cashfree request failed.',
+            'data' => $json,
+        ];
+    }
+    return ['ok' => true, 'status' => $status, 'message' => '', 'data' => $json];
+}
+
+function cashfreeRedirectUrl(array $data): string
+{
+    $payments = isset($data['payments']) && is_array($data['payments']) ? $data['payments'] : [];
+    $nested = isset($data['data']) && is_array($data['data']) ? $data['data'] : [];
+    $candidates = [
+        $data['payment_link'] ?? null,
+        $data['payment_url'] ?? null,
+        $payments['web'] ?? null,
+        $payments['redirect_url'] ?? null,
+        $payments['app'] ?? null,
+        $nested['url'] ?? null,
+        $data['redirect_url'] ?? null,
+        $data['url'] ?? null,
+    ];
+    foreach ($candidates as $cand) {
+        if (!is_string($cand) || !preg_match('#^https?://#i', $cand)) {
+            continue;
+        }
+        $p = parse_url($cand);
+        $h = strtolower((string)($p['host'] ?? ''));
+        $path = (string)($p['path'] ?? '');
+        if (($h === 'api.cashfree.com' || $h === 'sandbox.cashfree.com') && preg_match('#^/pg/orders/[^/]+/payments/?$#', $path)) {
+            continue;
+        }
+        return $cand;
+    }
+    return '';
+}
+
+function smbupiRequest(array $cfg, string $apiPath, array $payload): array
+{
+    $smb = getEffectiveSmbUpi($cfg);
+    if (!$smb['configured']) {
+        return ['ok' => false, 'status' => 503, 'message' => 'SMB UPI credentials are not configured.', 'data' => []];
+    }
+    $url = $smb['baseUrl'] . '/' . ltrim($apiPath, '/');
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST => true,
+        CURLOPT_HTTPHEADER => [
+            'Accept: application/json',
+            'Content-Type: application/json',
+            'X-API-Key: ' . $smb['apiKey'],
+            'X-API-Secret: ' . $smb['apiSecret'],
+        ],
+        CURLOPT_POSTFIELDS => json_encode($payload),
+        CURLOPT_TIMEOUT => 30,
+    ]);
+    $text = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if (!is_string($text)) {
+        return ['ok' => false, 'status' => 502, 'message' => 'Unable to connect to SMB UPI.', 'data' => []];
+    }
+    $json = json_decode($text, true);
+    if (!is_array($json)) {
+        $json = ['message' => $text];
+    }
+    $outerStatus = strtolower((string)($json['status'] ?? ''));
+    if ($status < 200 || $status >= 300 || $outerStatus === 'error' || $outerStatus === 'failed' || ($json['success'] ?? null) === false) {
+        return [
+            'ok' => false,
+            'status' => $status ?: 502,
+            'message' => (string)($json['message'] ?? $json['error'] ?? 'SMB UPI request failed.'),
+            'data' => $json,
+        ];
+    }
+    return ['ok' => true, 'status' => $status, 'message' => (string)($json['message'] ?? ''), 'data' => $json];
+}
+
+function verifySmbUpiOrder(array $cfg, string $orderId, ?float $expectedAmount = null): array
+{
+    if (!validOrderId($orderId)) {
+        return ['status' => 'INVALID'];
+    }
+    $resp = smbupiRequest($cfg, '/check-status', ['order_id' => $orderId]);
+    if (!$resp['ok']) {
+        return ['status' => 'UNKNOWN'];
+    }
+    $outer = $resp['data'];
+    $rawData = isset($outer['data']) && is_array($outer['data']) ? $outer['data'] : [];
+    $txStatus = strtolower((string)($rawData['status'] ?? $rawData['payment_status'] ?? $rawData['txn_status'] ?? $outer['payment_status'] ?? $outer['txn_status'] ?? $outer['order_status'] ?? ''));
+    $utr = trim((string)($rawData['utr'] ?? $outer['utr'] ?? ''));
+    $rawAmt = $rawData['amount'] ?? $outer['amount'] ?? null;
+    $amount = is_numeric($rawAmt) ? (float)$rawAmt : null;
+
+    if ($expectedAmount !== null && $amount !== null && abs($amount - $expectedAmount) > 1.0) {
+        return ['status' => 'FAILED', 'utr' => $utr ?: null, 'amount' => $amount];
+    }
+    if (in_array($txStatus, ['success', 'paid', 'completed', 'captured'], true)) {
+        return ['status' => 'PAID', 'utr' => $utr ?: null, 'amount' => $amount];
+    }
+    if (in_array($txStatus, ['failed', 'failure', 'expired', 'cancelled', 'canceled', 'rejected'], true)) {
+        return ['status' => 'FAILED', 'utr' => $utr ?: null, 'amount' => $amount];
+    }
+    if (in_array($txStatus, ['pending', 'created', 'initiated', 'processing', 'active'], true)) {
+        return ['status' => 'PENDING', 'utr' => $utr ?: null, 'amount' => $amount];
+    }
+    return ['status' => 'UNKNOWN', 'utr' => $utr ?: null, 'amount' => $amount];
+}
+
+function rowToOrder(array $row): array
+{
+    $items = json_decode((string)($row['items_json'] ?? '[]'), true);
+    $address = json_decode((string)($row['address_json'] ?? '{}'), true);
+    return [
+        'id' => (string)$row['id'],
+        'ref' => (string)$row['order_ref'],
+        'date' => (string)$row['order_date'],
+        'status' => (string)$row['status'],
+        'paymentStatus' => (string)$row['payment_status'],
+        'paymentGateway' => (string)$row['payment_gateway'],
+        'cfOrderId' => (string)($row['cf_order_id'] ?? ''),
+        'utr' => (string)($row['utr'] ?? ''),
+        'items' => is_array($items) ? $items : [],
+        'subtotal' => (float)$row['subtotal'],
+        'discount' => (float)$row['discount'],
+        'total' => (float)$row['total'],
+        'address' => is_array($address) ? $address : [],
+        'paymentMethod' => (string)$row['payment_method'],
+        'createdAt' => gmdate('c', strtotime((string)$row['created_at']) ?: time()),
+        'updatedAt' => gmdate('c', strtotime((string)$row['updated_at']) ?: time()),
+    ];
+}
+
+function rowToProduct(array $row, bool $summary = false): array
+{
+    $payload = json_decode((string)($row['payload_json'] ?? '{}'), true);
+    if (!is_array($payload)) {
+        $payload = [];
+    }
+    $images = json_decode((string)($row['images_json'] ?? '[]'), true);
+    if (!is_array($images)) {
+        $images = [];
+    }
+    $base = [
+        'id' => (string)$row['id'],
+        'title' => (string)$row['title'],
+        'price' => (int)$row['price'],
+        'mrp' => (int)$row['mrp'],
+        'category' => (string)$row['category'],
+        'categoryLabel' => (string)$row['category_label'],
+        'catOrder' => (int)$row['cat_order'],
+        'onHome' => (bool)((int)$row['on_home']),
+        'homeOrder' => (int)$row['home_order'],
+        'images' => $summary ? array_slice($images, 0, 2) : $images,
+        'rating' => (float)($payload['rating'] ?? 4.9),
+        'reviewCount' => (int)($payload['reviewCount'] ?? 18),
+        'hidden' => (bool)((int)$row['hidden']),
+        'isCustom' => (bool)((int)$row['is_custom']),
+    ];
+    if ($summary) {
+        return $base;
+    }
+    return array_merge($payload, $base);
+}
+
+function applyPaymentStatusToOrder(PDO $pdo, array $orderRow, string $localPaymentStatus, ?string $utr = null): array
+{
+    $curPayment = (string)$orderRow['payment_status'];
+    $curStatus = (string)$orderRow['status'];
+    $nextUtr = ($utr !== null && $utr !== '') ? $utr : (string)($orderRow['utr'] ?? '');
+
+    if ($curPayment === 'PAID' && $localPaymentStatus !== 'PAID') {
+        if ($nextUtr !== (string)($orderRow['utr'] ?? '')) {
+            $stmt = $pdo->prepare('UPDATE orders SET utr = ? WHERE id = ?');
+            $stmt->execute([$nextUtr, $orderRow['id']]);
+        }
+        $stmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? LIMIT 1');
+        $stmt->execute([$orderRow['id']]);
+        return rowToOrder($stmt->fetch() ?: $orderRow);
+    }
+
+    $isAwaiting = in_array($curStatus, ['Awaiting UPI Payment', 'Awaiting Cashfree Payment', 'Payment Failed'], true);
+    $nextStatus = $curStatus;
+    if ($localPaymentStatus === 'PAID' && $isAwaiting) {
+        $nextStatus = 'Confirmed · Preparing Shipment (Est. 3-5 days)';
+    } elseif ($localPaymentStatus === 'FAILED' && in_array($curStatus, ['Awaiting UPI Payment', 'Awaiting Cashfree Payment'], true)) {
+        $nextStatus = 'Payment Failed';
+    }
+
+    $stmt = $pdo->prepare('UPDATE orders SET payment_status = ?, status = ?, utr = ? WHERE id = ?');
+    $stmt->execute([$localPaymentStatus, $nextStatus, $nextUtr, $orderRow['id']]);
+
+    $stmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? LIMIT 1');
+    $stmt->execute([$orderRow['id']]);
+    return rowToOrder($stmt->fetch() ?: $orderRow);
+}
+
+function getAppOrigin(array $cfg): string
+{
+    $configured = trim((string)($cfg['APP_URL'] ?? ''));
+    if ($configured !== '') {
+        return rtrim($configured, '/');
+    }
+    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    $scheme = $https ? 'https' : 'http';
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    return "{$scheme}://{$host}";
+}
+
+// Parse normalized path (strip query string and leading /api)
+$reqUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+$pathOnly = (string)(parse_url($reqUri, PHP_URL_PATH) ?? '/');
+if (strpos($pathOnly, '/api/') === 0) {
+    $route = substr($pathOnly, 4);
+} elseif ($pathOnly === '/api') {
+    $route = '/';
+} else {
+    $route = $pathOnly;
+}
+$route = '/' . ltrim($route, '/');
+$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+
+$pdo = getDb($cfg);
+
+// 1. Public Payment Config
+if ($method === 'GET' && $route === '/payments/config') {
+    sendJson(200, getPublicGatewayPayload($pdo, $cfg));
+}
+
+// 2. Public Product Catalog
+if ($method === 'GET' && $route === '/products') {
+    $isSummary = (($_GET['view'] ?? '') === 'summary');
+    $stmt = $pdo->query('SELECT * FROM products WHERE hidden = 0 ORDER BY is_custom DESC, cat_order ASC, home_order ASC');
+    $rows = $stmt->fetchAll();
+    $list = array_map(fn($r) => rowToProduct($r, $isSummary), $rows);
+    sendJson(200, ['products' => $list]);
+}
+
+// 3. Public Single Product Detail
+if ($method === 'GET' && preg_match('#^/products/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
+    $stmt = $pdo->prepare('SELECT * FROM products WHERE id = ? AND hidden = 0 LIMIT 1');
+    $stmt->execute([$m[1]]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        sendJson(404, ['error' => 'Product not found']);
+    }
+    sendJson(200, ['product' => rowToProduct($row, false)]);
+}
+
+// 4. Authoritative Checkout Create Order
+if ($method === 'POST' && $route === '/checkout/create-order') {
+    $body = getJsonBody();
+    $cf = getEffectiveCashfree($pdo, $cfg);
+    $smb = getEffectiveSmbUpi($cfg);
+
+    $requestedGw = ($body['gateway'] ?? '') === 'cashfree'
+        ? 'cashfree'
+        : (($body['gateway'] ?? '') === 'smbupi' ? 'smbupi' : null);
+
+    $selectedGw = null;
+    if ($requestedGw === 'cashfree') {
+        if ($cf['enabled'] && $cf['configured']) {
+            $selectedGw = 'cashfree';
+        }
+    } elseif ($requestedGw === 'smbupi') {
+        if ($smb['enabled'] && $smb['configured']) {
+            $selectedGw = 'smbupi';
+        }
+    } else {
+        if ($cf['enabled'] && $cf['configured']) {
+            $selectedGw = 'cashfree';
+        } elseif ($smb['enabled'] && $smb['configured']) {
+            $selectedGw = 'smbupi';
+        }
+    }
+
+    if ($selectedGw === null) {
+        sendJson(503, ['ok' => false, 'message' => 'Online payment is currently unavailable. Please try again shortly.']);
+    }
+
+    $addr = is_array($body['address'] ?? null) ? $body['address'] : [];
+    $cleanPhone = substr((string)preg_replace('/\D+/', '', (string)($addr['number'] ?? '')), -10);
+    $fname = trim((string)($addr['fname'] ?? ''));
+    $lname = trim((string)($addr['lname'] ?? ''));
+    $pin = trim((string)($addr['pin'] ?? ''));
+    $flat = trim((string)($addr['flat'] ?? ''));
+    $area = trim((string)($addr['area'] ?? ''));
+    $city = trim((string)($addr['city'] ?? ''));
+    $state = trim((string)($addr['state'] ?? ''));
+
+    if (
+        !preg_match('/^[6-9]\d{9}$/', $cleanPhone) ||
+        $fname === '' ||
+        $lname === '' ||
+        !preg_match('/^[1-9]\d{5}$/', $pin) ||
+        $flat === '' ||
+        $area === '' ||
+        $city === '' ||
+        $state === ''
+    ) {
+        sendJson(422, ['ok' => false, 'message' => 'Please complete all required delivery details cleanly.']);
+    }
+
+    $reqItems = is_array($body['items'] ?? null) ? $body['items'] : [];
+    if (count($reqItems) === 0 || count($reqItems) > 50) {
+        sendJson(422, ['ok' => false, 'message' => 'Cart is empty or invalid order total.']);
+    }
+
+    $normalizedMap = [];
+    $prodStmt = $pdo->prepare('SELECT * FROM products WHERE id = ? AND hidden = 0 LIMIT 1');
+    foreach ($reqItems as $reqItem) {
+        if (!is_array($reqItem) || empty($reqItem['productId'])) {
+            sendJson(422, ['ok' => false, 'message' => 'Invalid cart item.']);
+        }
+        $pid = (string)$reqItem['productId'];
+        $prodStmt->execute([$pid]);
+        $prodRow = $prodStmt->fetch();
+        if (!$prodRow) {
+            sendJson(422, ['ok' => false, 'message' => 'Selected product is no longer available.']);
+        }
+        $prod = rowToProduct($prodRow, false);
+        $qty = max(1, min(20, (int)($reqItem['qty'] ?? 1)));
+        $size = trim((string)($reqItem['size'] ?? 'Standard'));
+        if ($size === '') {
+            $size = 'Standard';
+        }
+        $size = substr($size, 0, 40);
+        $color = trim((string)($reqItem['color'] ?? ''));
+        $color = $color !== '' ? substr($color, 0, 40) : null;
+
+        $price = (float)$prod['price'];
+        $mrp = (float)$prod['mrp'];
+        $image = (string)($prod['images'][0] ?? '');
+        if (!empty($prod['variants']) && is_array($prod['variants'])) {
+            foreach ($prod['variants'] as $v) {
+                $matchSize = ($size === '' || empty($v['size']) || $v['size'] === $size);
+                $matchColor = ($color === null || empty($v['color']) || $v['color'] === $color);
+                if ($matchSize && $matchColor) {
+                    if (!empty($v['price']) && (float)$v['price'] > 0) {
+                        $price = (float)$v['price'];
+                    }
+                    if (!empty($v['mrp']) && (float)$v['mrp'] > 0) {
+                        $mrp = (float)$v['mrp'];
+                    }
+                    if (!empty($v['imgs'][0])) {
+                        $image = (string)$v['imgs'][0];
+                    }
+                    break;
+                }
+            }
+        }
+
+        $lineId = "{$pid}__{$size}__" . ($color ?? '');
+        if (isset($normalizedMap[$lineId])) {
+            $normalizedMap[$lineId]['qty'] += $qty;
+        } else {
+            $normalizedMap[$lineId] = [
+                'id' => $lineId,
+                'productId' => $pid,
+                'title' => $prod['title'],
+                'price' => $price,
+                'mrp' => $mrp,
+                'image' => $image,
+                'size' => $size,
+                'color' => $color,
+                'qty' => $qty,
+            ];
+        }
+    }
+
+    $normalized = array_values($normalizedMap);
+    $totalQty = 0;
+    $subtotal = 0.0;
+    $units = [];
+    foreach ($normalized as $it) {
+        $totalQty += $it['qty'];
+        $subtotal += $it['price'] * $it['qty'];
+        for ($k = 0; $k < $it['qty']; $k++) {
+            $units[] = ['id' => $it['id'], 'price' => $it['price']];
+        }
+    }
+    usort($units, fn($a, $b) => $a['price'] <=> $b['price']);
+    $freeQty = intdiv($totalQty, 4);
+    $freeMap = [];
+    $discount = 0.0;
+    for ($i = 0; $i < $freeQty; $i++) {
+        $u = $units[$i] ?? null;
+        if (!$u) {
+            break;
+        }
+        $discount += $u['price'];
+        if (!isset($freeMap[$u['id']])) {
+            $freeMap[$u['id']] = ['count' => 0, 'saved' => 0.0];
+        }
+        $freeMap[$u['id']]['count'] += 1;
+        $freeMap[$u['id']]['saved'] += $u['price'];
+    }
+
+    $finalItems = [];
+    foreach ($normalized as $it) {
+        $f = $freeMap[$it['id']] ?? ['count' => 0, 'saved' => 0.0];
+        $it['freeQty'] = $f['count'];
+        $it['discount'] = $f['saved'];
+        $it['lineTotal'] = $it['price'] * $it['qty'] - $f['saved'];
+        $finalItems[] = $it;
+    }
+
+    $total = round(max(0.0, $subtotal - $discount), 2);
+    if ($total < 1.0) {
+        sendJson(422, ['ok' => false, 'message' => 'Invalid order total.']);
+    }
+
+    $stamp = gmdate('YmdHis');
+    $rand8 = strtoupper(bin2hex(random_bytes(4)));
+    $orderRef = "ORD_{$stamp}_{$rand8}";
+    $ordId = 'ord_' . (string)round(microtime(true) * 1000);
+    $dateStr = date('d M Y');
+    $customerName = trim("{$fname} {$lname}") ?: 'Customer';
+    $rawEmail = trim((string)($addr['email'] ?? ''));
+    $customerEmail = filter_var($rawEmail, FILTER_VALIDATE_EMAIL) ? $rawEmail : "customer+{$stamp}@example.com";
+    $appOrigin = getAppOrigin($cfg);
+
+    $cleanAddr = [
+        'number' => $cleanPhone,
+        'email' => $rawEmail,
+        'fname' => $fname,
+        'lname' => $lname,
+        'name' => $customerName,
+        'pin' => $pin,
+        'flat' => $flat,
+        'area' => $area,
+        'landmark' => trim((string)($addr['landmark'] ?? '')),
+        'city' => $city,
+        'state' => $state,
+    ];
+
+    $statusText = $selectedGw === 'smbupi' ? 'Awaiting UPI Payment' : 'Awaiting Cashfree Payment';
+    $paymentMethodLabel = $selectedGw === 'smbupi' ? 'SMB UPI' : 'Cashfree';
+
+    $insStmt = $pdo->prepare(
+        'INSERT INTO orders (id, order_ref, order_date, status, payment_status, payment_gateway, items_json, subtotal, discount, total, customer_mobile, address_json, payment_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    $insStmt->execute([
+        $ordId,
+        $orderRef,
+        $dateStr,
+        $statusText,
+        'PENDING',
+        $selectedGw,
+        json_encode($finalItems, JSON_UNESCAPED_SLASHES),
+        $subtotal,
+        $discount,
+        $total,
+        $cleanPhone,
+        json_encode($cleanAddr, JSON_UNESCAPED_SLASHES),
+        $paymentMethodLabel,
+    ]);
+
+    if ($selectedGw === 'smbupi') {
+        $smbRes = smbupiRequest($cfg, '/create-order', [
+            'order_id' => $orderRef,
+            'amount' => $total,
+            'customer_name' => $customerName,
+            'customer_mobile' => $cleanPhone,
+            'callback_url' => "{$appOrigin}/address?order_id=" . urlencode($orderRef) . '&gateway=smbupi',
+            'description' => "Order Payment #{$orderRef}",
+        ]);
+        if (!$smbRes['ok']) {
+            $pdo->prepare("UPDATE orders SET payment_status = 'FAILED', status = 'Payment Failed' WHERE id = ?")->execute([$ordId]);
+            sendJson((int)($smbRes['status'] ?: 502), ['ok' => false, 'message' => $smbRes['message'] ?: 'Unable to start SMB UPI payment.']);
+        }
+        $nested = isset($smbRes['data']['data']) && is_array($smbRes['data']['data']) ? $smbRes['data']['data'] : [];
+        $redirectUrl = (string)($smbRes['data']['payment_url'] ?? $nested['payment_url'] ?? $smbRes['data']['url'] ?? $nested['url'] ?? '');
+        $qrUrl = (string)($smbRes['data']['qr_image_url'] ?? $nested['qr_image_url'] ?? '');
+        $upiIntent = (string)($smbRes['data']['upi_intent'] ?? $nested['upi_intent'] ?? '');
+
+        if ($redirectUrl === '' && $qrUrl === '' && $upiIntent === '') {
+            $pdo->prepare("UPDATE orders SET payment_status = 'FAILED', status = 'Payment Failed' WHERE id = ?")->execute([$ordId]);
+            sendJson(502, ['ok' => false, 'message' => 'SMB UPI did not return a payment URL, QR code, or UPI intent.']);
+        }
+
+        $ordRowStmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? LIMIT 1');
+        $ordRowStmt->execute([$ordId]);
+        sendJson(200, [
+            'ok' => true,
+            'gateway' => 'smbupi',
+            'order_id' => $orderRef,
+            'redirect_url' => $redirectUrl,
+            'payment_url' => $redirectUrl,
+            'qr_image_url' => $qrUrl,
+            'upi_intent' => $upiIntent,
+            'order' => rowToOrder($ordRowStmt->fetch()),
+        ]);
+    }
+
+    // Cashfree Hosted Checkout (2022-01-01 payment_link)
+    $cfPayload = [
+        'order_id' => $orderRef,
+        'order_amount' => $total,
+        'order_currency' => 'INR',
+        'customer_details' => [
+            'customer_id' => "guest_{$ordId}",
+            'customer_name' => $customerName,
+            'customer_email' => $customerEmail,
+            'customer_phone' => $cleanPhone,
+        ],
+        'order_meta' => [
+            'return_url' => "{$appOrigin}/address?order_id=" . urlencode($orderRef),
+            'notify_url' => "{$appOrigin}/api/payments/cashfree/webhook",
+        ],
+        'order_note' => "Website order {$orderRef}",
+    ];
+
+    $cfRes = cashfreeRequest($pdo, $cfg, 'POST', '/orders', $cfPayload, CASHFREE_CREATE_API_VERSION);
+    if (!$cfRes['ok']) {
+        $pdo->prepare("UPDATE orders SET payment_status = 'FAILED', status = 'Payment Failed' WHERE id = ?")->execute([$ordId]);
+        sendJson((int)($cfRes['status'] ?: 502), ['ok' => false, 'message' => $cfRes['message'] ?: 'Unable to start online payment.']);
+    }
+
+    $redirectUrl = cashfreeRedirectUrl($cfRes['data']);
+    if ($redirectUrl === '') {
+        $pdo->prepare("UPDATE orders SET payment_status = 'FAILED', status = 'Payment Failed' WHERE id = ?")->execute([$ordId]);
+        sendJson(502, ['ok' => false, 'message' => 'Cashfree did not return a hosted checkout URL.']);
+    }
+
+    $cfOrderId = isset($cfRes['data']['cf_order_id']) ? (string)$cfRes['data']['cf_order_id'] : '';
+    if ($cfOrderId !== '') {
+        $pdo->prepare('UPDATE orders SET cf_order_id = ? WHERE id = ?')->execute([$cfOrderId, $ordId]);
+    }
+
+    $ordRowStmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? LIMIT 1');
+    $ordRowStmt->execute([$ordId]);
+    sendJson(200, [
+        'ok' => true,
+        'gateway' => 'cashfree',
+        'order_id' => $orderRef,
+        'redirect_url' => $redirectUrl,
+        'order' => rowToOrder($ordRowStmt->fetch()),
+    ]);
+}
+
+// 5. Payment Status Verify (Unified Cashfree + SMB UPI)
+if ($method === 'POST' && ($route === '/payments/verify' || $route === '/payments/cashfree/verify')) {
+    $body = getJsonBody();
+    $orderRef = trim((string)($body['orderRef'] ?? ''));
+    if (!validOrderId($orderRef)) {
+        sendJson(400, ['error' => 'Invalid payment response.']);
+    }
+
+    $stmt = $pdo->prepare('SELECT * FROM orders WHERE order_ref = ? LIMIT 1');
+    $stmt->execute([$orderRef]);
+    $orderRow = $stmt->fetch();
+
+    if (!$orderRow) {
+        $cf = getEffectiveCashfree($pdo, $cfg);
+        if ($cf['enabled'] && $cf['configured']) {
+            $cfResp = cashfreeRequest($pdo, $cfg, 'GET', '/orders/' . urlencode($orderRef));
+            if ($cfResp['ok']) {
+                $cfStatus = strtoupper((string)($cfResp['data']['order_status'] ?? 'UNKNOWN'));
+                $payStatus = $cfStatus === 'PAID' ? 'PAID' : (in_array($cfStatus, ['EXPIRED', 'TERMINATED'], true) ? 'FAILED' : 'PENDING');
+                $amt = isset($cfResp['data']['order_amount']) && is_numeric($cfResp['data']['order_amount']) ? (float)$cfResp['data']['order_amount'] : null;
+                sendJson(200, [
+                    'orderRef' => $orderRef,
+                    'gateway' => 'cashfree',
+                    'cfStatus' => $cfStatus,
+                    'gatewayStatus' => $payStatus,
+                    'paymentStatus' => $payStatus,
+                    'amount' => $amt,
+                ]);
+            }
+        }
+        sendJson(404, ['error' => 'Order not found.']);
+    }
+
+    $gw = (string)$orderRow['payment_gateway'];
+    if ($gw === 'smbupi') {
+        $smbRes = verifySmbUpiOrder($cfg, $orderRef, (float)$orderRow['total']);
+        if ($smbRes['status'] === 'UNKNOWN' || $smbRes['status'] === 'INVALID') {
+            sendJson(502, ['error' => 'Unable to verify payment status with SMB UPI.', 'order' => rowToOrder($orderRow)]);
+        }
+        $updated = applyPaymentStatusToOrder($pdo, $orderRow, $smbRes['status'], $smbRes['utr'] ?? null);
+        sendJson(200, ['order' => $updated, 'gateway' => 'smbupi', 'gatewayStatus' => $smbRes['status']]);
+    }
+
+    $cfResp = cashfreeRequest($pdo, $cfg, 'GET', '/orders/' . urlencode($orderRef));
+    if (!$cfResp['ok']) {
+        sendJson(502, ['error' => 'Unable to verify payment status with Cashfree.', 'order' => rowToOrder($orderRow)]);
+    }
+    $cfStatus = strtoupper((string)($cfResp['data']['order_status'] ?? 'UNKNOWN'));
+    $localPay = $cfStatus === 'PAID' ? 'PAID' : (in_array($cfStatus, ['EXPIRED', 'TERMINATED'], true) ? 'FAILED' : 'PENDING');
+    $updated = applyPaymentStatusToOrder($pdo, $orderRow, $localPay);
+    sendJson(200, ['order' => $updated, 'gateway' => 'cashfree', 'cfStatus' => $cfStatus, 'gatewayStatus' => $cfStatus]);
+}
+
+// 6. Cashfree Server-to-Server Webhook
+if ($method === 'POST' && $route === '/payments/cashfree/webhook') {
+    $cf = getEffectiveCashfree($pdo, $cfg);
+    if (!$cf['configured']) {
+        sendJson(503, ['ok' => false]);
+    }
+    $sig = trim((string)($_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] ?? ''));
+    $ts = trim((string)($_SERVER['HTTP_X_WEBHOOK_TIMESTAMP'] ?? ''));
+    $rawBody = getRawBody();
+
+    if ($sig === '' || $ts === '' || $cf['secretKey'] === '') {
+        sendJson(401, ['ok' => false]);
+    }
+    $expected = base64_encode(hash_hmac('sha256', $ts . $rawBody, $cf['secretKey'], true));
+    if (!hash_equals($expected, $sig)) {
+        sendJson(401, ['ok' => false]);
+    }
+
+    $body = getJsonBody();
+    $orderRef = trim((string)($body['data']['order']['order_id'] ?? $body['data']['payment']['order_id'] ?? $body['order_id'] ?? ''));
+    if (validOrderId($orderRef)) {
+        $stmt = $pdo->prepare('SELECT * FROM orders WHERE order_ref = ? LIMIT 1');
+        $stmt->execute([$orderRef]);
+        $orderRow = $stmt->fetch();
+        if ($orderRow) {
+            $cfResp = cashfreeRequest($pdo, $cfg, 'GET', '/orders/' . urlencode($orderRef));
+            if ($cfResp['ok']) {
+                $cfStatus = strtoupper((string)($cfResp['data']['order_status'] ?? 'UNKNOWN'));
+                $localPay = $cfStatus === 'PAID' ? 'PAID' : (in_array($cfStatus, ['EXPIRED', 'TERMINATED'], true) ? 'FAILED' : 'PENDING');
+                applyPaymentStatusToOrder($pdo, $orderRow, $localPay);
+            }
+        }
+    }
+    sendJson(200, ['ok' => true]);
+}
+
+// 7. SMB UPI Webhook
+if ($method === 'POST' && ($route === '/payments/smbupi/webhook' || $route === '/webhooks/pay-on-gateway')) {
+    $smb = getEffectiveSmbUpi($cfg);
+    $secrets = array_values(array_unique(array_filter([$smb['webhookSecret'], $smb['apiSecret']])));
+    if (!$smb['configured'] || count($secrets) === 0) {
+        sendJson(503, ['status' => 'error', 'ok' => false]);
+    }
+    $rawBody = getRawBody();
+    $sigHeader = trim((string)(
+        $_SERVER['HTTP_X_PAYINDIA_SIGNATURE']
+        ?? $_SERVER['HTTP_X_WEBHOOK_SIGNATURE']
+        ?? $_SERVER['HTTP_X_SMB_SIGNATURE']
+        ?? $_SERVER['HTTP_X_SIGNATURE']
+        ?? ''
+    ));
+    if ($sigHeader === '') {
+        sendJson(401, ['status' => 'unauthorized', 'ok' => false]);
+    }
+    $matched = false;
+    foreach ($secrets as $sec) {
+        $expHex = hash_hmac('sha256', $rawBody, $sec, false);
+        $expB64 = base64_encode(hash_hmac('sha256', $rawBody, $sec, true));
+        if (hash_equals(strtolower($expHex), strtolower($sigHeader)) || hash_equals($expB64, $sigHeader)) {
+            $matched = true;
+            break;
+        }
+    }
+    if (!$matched) {
+        sendJson(401, ['status' => 'unauthorized', 'ok' => false]);
+    }
+    $body = getJsonBody();
+    $orderRef = trim((string)($body['data']['order_id'] ?? $body['order_id'] ?? ''));
+    if (validOrderId($orderRef)) {
+        $stmt = $pdo->prepare('SELECT * FROM orders WHERE order_ref = ? LIMIT 1');
+        $stmt->execute([$orderRef]);
+        $orderRow = $stmt->fetch();
+        if ($orderRow) {
+            $smbRes = verifySmbUpiOrder($cfg, $orderRef, (float)$orderRow['total']);
+            if ($smbRes['status'] !== 'UNKNOWN' && $smbRes['status'] !== 'INVALID') {
+                applyPaymentStatusToOrder($pdo, $orderRow, $smbRes['status'], $smbRes['utr'] ?? null);
+            }
+        }
+    }
+    sendJson(200, ['status' => 'ok', 'ok' => true]);
+}
+
+// 8. QR Image Allowlisted Proxy
+if ($method === 'GET' && $route === '/payments/qr-image') {
+    $rawUrl = trim((string)($_GET['url'] ?? ''));
+    $parsed = parse_url($rawUrl);
+    if (
+        !is_array($parsed) ||
+        strtolower((string)($parsed['scheme'] ?? '')) !== 'https' ||
+        strtolower((string)($parsed['host'] ?? '')) !== 'api.qrserver.com' ||
+        strpos((string)($parsed['path'] ?? ''), '/v1/create-qr-code/') !== 0
+    ) {
+        sendJson(400, ['error' => 'Unsupported QR image host.']);
+    }
+    $ch = curl_init($rawUrl);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_TIMEOUT => 6,
+    ]);
+    $bin = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $ctype = (string)(curl_getinfo($ch, CURLINFO_CONTENT_TYPE) ?: 'image/png');
+    curl_close($ch);
+    if ($status !== 200 || !is_string($bin) || !preg_match('#^image/(png|jpeg|jpg|webp|svg\+xml)#i', $ctype)) {
+        sendJson(502, ['error' => 'Unable to load QR image.']);
+    }
+    header('Content-Type: ' . $ctype);
+    header('Cache-Control: private, max-age=300');
+    echo $bin;
+    exit;
+}
+
+// 9. Customer Order Lookup (masks street/email PII)
+if ($method === 'GET' && $route === '/orders') {
+    $mobile = substr((string)preg_replace('/\D+/', '', (string)($_GET['mobile'] ?? '')), -10);
+    if (!preg_match('/^[6-9]\d{9}$/', $mobile)) {
+        sendJson(400, ['error' => 'Enter a valid 10-digit mobile number', 'orders' => []]);
+    }
+    $stmt = $pdo->prepare('SELECT * FROM orders WHERE customer_mobile = ? ORDER BY created_at DESC LIMIT 50');
+    $stmt->execute([$mobile]);
+    $orders = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $ord = rowToOrder($row);
+        $ord['address'] = [
+            'number' => $ord['address']['number'] ?? $mobile,
+            'email' => '',
+            'fname' => $ord['address']['fname'] ?? '',
+            'lname' => $ord['address']['lname'] ?? '',
+            'name' => $ord['address']['name'] ?? '',
+            'pin' => $ord['address']['pin'] ?? '',
+            'flat' => '',
+            'area' => '',
+            'landmark' => '',
+            'city' => $ord['address']['city'] ?? '',
+            'state' => $ord['address']['state'] ?? '',
+        ];
+        $orders[] = $ord;
+    }
+    sendJson(200, ['orders' => $orders]);
+}
+
+// 10. Customer Live Chat
+if ($method === 'GET' && $route === '/chat/messages') {
+    $phone = substr((string)preg_replace('/\D+/', '', (string)($_GET['phone'] ?? '')), -10);
+    if (!preg_match('/^[6-9]\d{9}$/', $phone)) {
+        sendJson(200, ['messages' => []]);
+    }
+    $stmt = $pdo->prepare('SELECT id, phone, customer_name AS customerName, sender, body, created_at AS createdAt FROM chat_messages WHERE phone = ? ORDER BY created_at ASC LIMIT 200');
+    $stmt->execute([$phone]);
+    sendJson(200, ['messages' => $stmt->fetchAll()]);
+}
+
+if ($method === 'POST' && $route === '/chat/send') {
+    $body = getJsonBody();
+    $phone = substr((string)preg_replace('/\D+/', '', (string)($body['phone'] ?? '')), -10);
+    $customerName = substr(trim((string)($body['customerName'] ?? 'Shopper')), 0, 60) ?: 'Shopper';
+    $msgBody = substr(trim((string)($body['body'] ?? '')), 0, 1000);
+    if (!preg_match('/^[6-9]\d{9}$/', $phone) || $msgBody === '') {
+        sendJson(400, ['error' => 'Valid phone and message required']);
+    }
+    $id = 'chat_' . round(microtime(true) * 1000) . '_' . random_int(100, 999);
+    $stmt = $pdo->prepare('INSERT INTO chat_messages (id, phone, customer_name, sender, body) VALUES (?, ?, ?, ?, ?)');
+    $stmt->execute([$id, $phone, $customerName, 'customer', $msgBody]);
+    sendJson(200, [
+        'message' => [
+            'id' => $id,
+            'phone' => $phone,
+            'customerName' => $customerName,
+            'sender' => 'customer',
+            'body' => $msgBody,
+            'createdAt' => gmdate('c'),
+        ],
+    ]);
+}
+
+// 11. Owner-Only Admin APIs
+if ($method === 'GET' && $route === '/admin/status') {
+    sendJson(200, ['configured' => true, 'ownerOnly' => true]);
+}
+
+if ($method === 'GET' && $route === '/admin/cashfree') {
+    requireAdmin($cfg);
+    $cf = getEffectiveCashfree($pdo, $cfg);
+    sendJson(200, [
+        'enabled' => $cf['enabled'],
+        'appId' => $cf['appId'],
+        'hasSecretKey' => $cf['hasSecretKey'],
+        'env' => $cf['env'],
+        'updatedAt' => $cf['updatedAt'],
+        'lastVerifiedAt' => $cf['lastVerifiedAt'],
+        'lastVerifyStatus' => $cf['lastVerifyStatus'],
+    ]);
+}
+
+if ($method === 'PUT' && $route === '/admin/cashfree') {
+    requireAdmin($cfg);
+    $body = getJsonBody();
+    $cur = getEffectiveCashfree($pdo, $cfg);
+    $appId = isset($body['appId']) ? trim((string)$body['appId']) : $cur['appId'];
+    $secretKey = isset($body['secretKey']) ? trim((string)$body['secretKey']) : '';
+    $envMode = ($body['env'] ?? '') === 'sandbox' ? 'sandbox' : 'production';
+    $enabled = isset($body['enabled']) ? (bool)$body['enabled'] : $cur['enabled'];
+
+    if ($enabled && $appId === '') {
+        sendJson(400, ['error' => 'Public Key (App ID) is required when activating Cashfree.']);
+    }
+
+    if ($secretKey !== '') {
+        $enc = encryptSecret($secretKey, $cfg);
+        $stmt = $pdo->prepare('UPDATE store_settings SET cashfree_enabled = ?, cashfree_app_id = ?, cashfree_secret_enc = ?, cashfree_env = ? WHERE id = 1');
+        $stmt->execute([$enabled ? 1 : 0, $appId, $enc, $envMode]);
+    } else {
+        $stmt = $pdo->prepare('UPDATE store_settings SET cashfree_enabled = ?, cashfree_app_id = ?, cashfree_env = ? WHERE id = 1');
+        $stmt->execute([$enabled ? 1 : 0, $appId, $envMode]);
+    }
+
+    $next = getEffectiveCashfree($pdo, $cfg);
+    sendJson(200, [
+        'enabled' => $next['enabled'],
+        'appId' => $next['appId'],
+        'hasSecretKey' => $next['hasSecretKey'],
+        'env' => $next['env'],
+        'updatedAt' => $next['updatedAt'],
+        'lastVerifiedAt' => $next['lastVerifiedAt'],
+        'lastVerifyStatus' => $next['lastVerifyStatus'],
+    ]);
+}
+
+if ($method === 'POST' && $route === '/admin/cashfree/test') {
+    requireAdmin($cfg);
+    $cf = getEffectiveCashfree($pdo, $cfg);
+    if (!$cf['configured']) {
+        sendJson(400, ['ok' => false, 'error' => 'Public Key (App ID) and Secret Key are required.']);
+    }
+    $probe = cashfreeRequest($pdo, $cfg, 'GET', '/orders/__KZ_PING_CHECK__');
+    $ok = ($probe['status'] === 404 || $probe['ok']);
+    $statusText = $ok ? 'Connected (' . strtoupper($cf['env']) . ')' : 'Auth Failed (' . ($probe['status'] ?: 'ERR') . ')';
+
+    $pdo->prepare('UPDATE store_settings SET cashfree_last_verified_at = NOW(), cashfree_last_verify_status = ? WHERE id = 1')->execute([$statusText]);
+    $next = getEffectiveCashfree($pdo, $cfg);
+    $settingsPayload = [
+        'enabled' => $next['enabled'],
+        'appId' => $next['appId'],
+        'hasSecretKey' => $next['hasSecretKey'],
+        'env' => $next['env'],
+        'updatedAt' => $next['updatedAt'],
+        'lastVerifiedAt' => $next['lastVerifiedAt'],
+        'lastVerifyStatus' => $next['lastVerifyStatus'],
+    ];
+
+    if ($ok) {
+        sendJson(200, [
+            'ok' => true,
+            'status' => $cf['env'],
+            'message' => 'Cashfree ' . strtoupper($cf['env']) . ' API Key & Secret Key verified!',
+            'settings' => $settingsPayload,
+        ]);
+    }
+    sendJson(400, [
+        'ok' => false,
+        'error' => $probe['message'] ?: 'Cashfree API rejected keys',
+        'settings' => $settingsPayload,
+    ]);
+}
+
+if ($method === 'GET' && $route === '/admin/pixel') {
+    requireAdmin($cfg);
+    sendJson(200, getEffectivePixel($pdo, $cfg));
+}
+
+if ($method === 'PUT' && $route === '/admin/pixel') {
+    requireAdmin($cfg);
+    $body = getJsonBody();
+    $rawId = trim((string)($body['pixelId'] ?? ''));
+    $enabled = isset($body['enabled']) ? (bool)$body['enabled'] : true;
+    if ($rawId !== '' && !preg_match('/^\d{10,22}$/', $rawId)) {
+        sendJson(400, ['error' => 'Facebook Pixel ID must be a 10 to 22 digit number.']);
+    }
+    $stmt = $pdo->prepare('UPDATE store_settings SET facebook_pixel_enabled = ?, facebook_pixel_id = ? WHERE id = 1');
+    $stmt->execute([$enabled ? 1 : 0, $rawId]);
+    sendJson(200, getEffectivePixel($pdo, $cfg));
+}
+
+if ($method === 'GET' && $route === '/admin/orders') {
+    requireAdmin($cfg);
+    $stmt = $pdo->query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200');
+    $orders = array_map('rowToOrder', $stmt->fetchAll());
+    sendJson(200, ['orders' => $orders]);
+}
+
+if ($method === 'PATCH' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
+    requireAdmin($cfg);
+    $id = $m[1];
+    $body = getJsonBody();
+    $nextStatus = trim((string)($body['status'] ?? ''));
+    $allowedStatuses = [
+        'Awaiting Cashfree Payment',
+        'Awaiting UPI Payment',
+        'Confirmed · Preparing Shipment (Est. 3-5 days)',
+        'Packed · Ready for Pickup',
+        'Shipped · In Transit',
+        'Out for Delivery',
+        'Delivered',
+        'Cancelled',
+    ];
+    if (!in_array($nextStatus, $allowedStatuses, true)) {
+        sendJson(400, ['error' => 'Invalid order status value']);
+    }
+    $stmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? OR order_ref = ? LIMIT 1');
+    $stmt->execute([$id, $id]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        sendJson(404, ['error' => 'Order not found']);
+    }
+    $pdo->prepare('UPDATE orders SET status = ? WHERE id = ?')->execute([$nextStatus, $row['id']]);
+    $stmt->execute([$row['id'], $row['id']]);
+    sendJson(200, ['order' => rowToOrder($stmt->fetch())]);
+}
+
+if ($method === 'POST' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})/sync-payment$#', $route, $m)) {
+    requireAdmin($cfg);
+    $id = $m[1];
+    $stmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? OR order_ref = ? LIMIT 1');
+    $stmt->execute([$id, $id]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        sendJson(404, ['error' => 'Order not found']);
+    }
+    if (($row['payment_gateway'] ?? '') === 'smbupi') {
+        $smbRes = verifySmbUpiOrder($cfg, (string)$row['order_ref'], (float)$row['total']);
+        if ($smbRes['status'] === 'UNKNOWN' || $smbRes['status'] === 'INVALID') {
+            sendJson(502, ['error' => 'Could not sync with SMB UPI API']);
+        }
+        $updated = applyPaymentStatusToOrder($pdo, $row, $smbRes['status'], $smbRes['utr'] ?? null);
+        sendJson(200, ['order' => $updated, 'gatewayStatus' => $smbRes['status']]);
+    }
+    $cfResp = cashfreeRequest($pdo, $cfg, 'GET', '/orders/' . urlencode((string)$row['order_ref']));
+    if (!$cfResp['ok']) {
+        sendJson(502, ['error' => 'Could not sync with Cashfree API']);
+    }
+    $cfStatus = strtoupper((string)($cfResp['data']['order_status'] ?? 'UNKNOWN'));
+    $localPay = $cfStatus === 'PAID' ? 'PAID' : (in_array($cfStatus, ['EXPIRED', 'TERMINATED'], true) ? 'FAILED' : 'PENDING');
+    $updated = applyPaymentStatusToOrder($pdo, $row, $localPay);
+    sendJson(200, ['order' => $updated, 'cfStatus' => $cfStatus]);
+}
+
+if ($method === 'GET' && $route === '/admin/chats') {
+    requireAdmin($cfg);
+    $stmt = $pdo->query('SELECT id, phone, customer_name AS customerName, sender, body, created_at AS createdAt FROM chat_messages ORDER BY created_at ASC LIMIT 500');
+    sendJson(200, ['messages' => $stmt->fetchAll()]);
+}
+
+if ($method === 'POST' && $route === '/admin/chats/reply') {
+    requireAdmin($cfg);
+    $body = getJsonBody();
+    $phone = substr((string)preg_replace('/\D+/', '', (string)($body['phone'] ?? '')), -10);
+    $msgBody = substr(trim((string)($body['body'] ?? '')), 0, 1000);
+    if (!preg_match('/^[6-9]\d{9}$/', $phone) || $msgBody === '') {
+        sendJson(400, ['error' => 'Valid phone and reply text required']);
+    }
+    $nameStmt = $pdo->prepare('SELECT customer_name FROM chat_messages WHERE phone = ? LIMIT 1');
+    $nameStmt->execute([$phone]);
+    $custName = (string)($nameStmt->fetchColumn() ?: 'Shopper');
+
+    $id = 'chat_' . round(microtime(true) * 1000) . '_' . random_int(100, 999);
+    $pdo->prepare('INSERT INTO chat_messages (id, phone, customer_name, sender, body) VALUES (?, ?, ?, ?, ?)')->execute([$id, $phone, $custName, 'admin', $msgBody]);
+    sendJson(200, [
+        'message' => [
+            'id' => $id,
+            'phone' => $phone,
+            'customerName' => $custName,
+            'sender' => 'admin',
+            'body' => $msgBody,
+            'createdAt' => gmdate('c'),
+        ],
+    ]);
+}
+
+$CATEGORY_LABELS = [
+    'shirt-short' => 'Shirt & Short',
+    'boys-sets' => 'boys-sets',
+    'hoodie-set' => 'Hoodie Set',
+    'girls-set' => 'girls-set',
+];
+
+if ($method === 'GET' && $route === '/admin/products') {
+    requireAdmin($cfg);
+    $stmt = $pdo->query('SELECT * FROM products ORDER BY is_custom DESC, cat_order ASC, home_order ASC');
+    $list = array_map(fn($r) => rowToProduct($r, false), $stmt->fetchAll());
+    sendJson(200, ['products' => $list]);
+}
+
+if ($method === 'POST' && $route === '/admin/products') {
+    requireAdmin($cfg);
+    $body = getJsonBody();
+    $title = substr(trim((string)($body['title'] ?? '')), 0, 140);
+    $cat = isset($CATEGORY_LABELS[(string)($body['category'] ?? '')]) ? (string)$body['category'] : 'shirt-short';
+    $catLabel = $CATEGORY_LABELS[$cat];
+    $price = (int)round((float)($body['price'] ?? 0));
+    $mrp = max($price, (int)round((float)($body['mrp'] ?? $price)));
+    $image = trim((string)($body['image'] ?? ''));
+    $onHome = isset($body['onHome']) ? (bool)$body['onHome'] : true;
+
+    $safeImg = $image !== '' && (strpos($image, '/assets/') === 0 || preg_match('#^https?://#i', $image));
+    if (strlen($title) < 3 || $price < 1 || !$safeImg) {
+        sendJson(400, ['error' => 'Valid title (min 3 chars), price (>= 1), and image URL (/assets/... or https://...) required.']);
+    }
+
+    $id = 'custom_' . bin2hex(random_bytes(6));
+    $payload = [
+        'id' => $id,
+        'title' => $title,
+        'category' => $cat,
+        'categoryLabel' => $catLabel,
+        'price' => $price,
+        'mrp' => $mrp,
+        'images' => [$image],
+        'rating' => 4.9,
+        'reviewCount' => 18,
+        'bars' => [88, 9, 2, 1, 0],
+        'reviews' => [[
+            'initial' => 'A',
+            'name' => 'Ananya R.',
+            'meta' => 'Mumbai · 2 days ago',
+            'stars' => 5,
+            'title' => 'Lovely quality',
+            'body' => 'Soft fabric and vibrant finish. Kids loved wearing it right away.',
+        ]],
+        'sizes' => ['1-2 Years', '2-3 Years', '3-4 Years', '4-5 Years', '5-6 Years', '6-7 Years', '7-8 Years'],
+        'colors' => [],
+        'variants' => [],
+        'descriptionBlocks' => [[
+            'type' => 'p',
+            'text' => 'Soft, breathable cotton-rich kids outfit crafted for all-day comfort and playful style.',
+        ]],
+        'onHome' => $onHome,
+        'homeOrder' => 0,
+        'catOrder' => 0,
+        'hidden' => false,
+        'isCustom' => true,
+    ];
+
+    $stmt = $pdo->prepare(
+        'INSERT INTO products (id, title, category, category_label, price, mrp, images_json, payload_json, on_home, home_order, cat_order, hidden, is_custom) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 1)'
+    );
+    $stmt->execute([
+        $id,
+        $title,
+        $cat,
+        $catLabel,
+        $price,
+        $mrp,
+        json_encode([$image], JSON_UNESCAPED_SLASHES),
+        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+        $onHome ? 1 : 0,
+    ]);
+    sendJson(200, ['product' => $payload]);
+}
+
+if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
+    requireAdmin($cfg);
+    $id = $m[1];
+    $stmt = $pdo->prepare('SELECT * FROM products WHERE id = ? LIMIT 1');
+    $stmt->execute([$id]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        sendJson(404, ['error' => 'Product not found']);
+    }
+    $prod = rowToProduct($row, false);
+    $body = getJsonBody();
+
+    if (isset($body['title']) && strlen(trim((string)$body['title'])) >= 3) {
+        $prod['title'] = substr(trim((string)$body['title']), 0, 140);
+    }
+    if (isset($body['price']) && is_numeric($body['price']) && (float)$body['price'] >= 1) {
+        $prod['price'] = (int)round((float)$body['price']);
+    }
+    if (isset($body['mrp']) && is_numeric($body['mrp']) && (float)$body['mrp'] >= 1) {
+        $prod['mrp'] = max((int)$prod['price'], (int)round((float)$body['mrp']));
+    }
+    if (isset($body['category']) && isset($CATEGORY_LABELS[(string)$body['category']])) {
+        $prod['category'] = (string)$body['category'];
+        $prod['categoryLabel'] = $CATEGORY_LABELS[$prod['category']];
+    }
+    if (isset($body['onHome'])) {
+        $prod['onHome'] = (bool)$body['onHome'];
+    }
+    if (isset($body['hidden'])) {
+        $prod['hidden'] = (bool)$body['hidden'];
+    }
+    if (isset($body['image'])) {
+        $img = trim((string)$body['image']);
+        if ($img !== '' && (strpos($img, '/assets/') === 0 || preg_match('#^https?://#i', $img))) {
+            $rest = array_slice($prod['images'] ?? [], 1);
+            $prod['images'] = array_merge([$img], $rest);
+        }
+    }
+
+    $upd = $pdo->prepare(
+        'UPDATE products SET title = ?, category = ?, category_label = ?, price = ?, mrp = ?, images_json = ?, payload_json = ?, on_home = ?, hidden = ? WHERE id = ?'
+    );
+    $upd->execute([
+        $prod['title'],
+        $prod['category'],
+        $prod['categoryLabel'],
+        (int)$prod['price'],
+        (int)$prod['mrp'],
+        json_encode($prod['images'], JSON_UNESCAPED_SLASHES),
+        json_encode($prod, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+        !empty($prod['onHome']) ? 1 : 0,
+        !empty($prod['hidden']) ? 1 : 0,
+        $id,
+    ]);
+    sendJson(200, ['product' => $prod]);
+}
+
+if ($method === 'DELETE' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
+    requireAdmin($cfg);
+    $id = $m[1];
+    $pdo->prepare('DELETE FROM products WHERE id = ? AND is_custom = 1')->execute([$id]);
+    sendJson(200, ['ok' => true]);
+}
+
+sendJson(404, ['error' => 'API route not found']);
