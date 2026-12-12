@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { COLLECTIONS } from '../data/catalog';
 import { useStore } from '../context/StoreContext';
 import { ProductCard } from '../components/ProductCard';
 
@@ -7,11 +6,11 @@ export const CategoryPage: React.FC<{ slug?: string; searchQuery?: string }> = (
   slug,
   searchQuery,
 }) => {
-  const { navigate, products } = useStore();
+  const { navigate, products, categories } = useStore();
   const [visibleCount, setVisibleCount] = useState(24);
   const loaderRef = useRef<HTMLDivElement>(null);
 
-  const collection = COLLECTIONS.find((c) => c.slug === slug);
+  const collection = categories.find((c) => c.slug === slug);
 
   useEffect(() => {
     setVisibleCount(24);

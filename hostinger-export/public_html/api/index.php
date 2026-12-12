@@ -12,16 +12,18 @@ header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store, no-cache, must-revalidate');
 header('X-LiteSpeed-Cache-Control: no-cache');
 
-// Strict CORS: allow same-origin only (no wildcard CORS on authenticated/API endpoints)
+// Strict CORS: allow same-origin only with credentials + CSRF header support
 $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-$host = $_SERVER['HTTP_HOST'] ?? '';
+$host = $_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '';
+$host = trim(explode(',', $host)[0]);
 if ($origin !== '' && $host !== '') {
     $parsedOrigin = parse_url($origin);
     $originHost = ($parsedOrigin['host'] ?? '') . (isset($parsedOrigin['port']) ? ':' . $parsedOrigin['port'] : '');
     if (strcasecmp($originHost, $host) === 0) {
         header('Access-Control-Allow-Origin: ' . $origin);
+        header('Access-Control-Allow-Credentials: true');
         header('Vary: Origin');
-        header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token');
+        header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token, X-CSRF-Token');
         header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
 }
@@ -33,6 +35,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
 
 const CASHFREE_VERIFY_API_VERSION = '2025-01-01';
 const CASHFREE_CREATE_API_VERSION = '2022-01-01';
+const ADMIN_COOKIE_NAME = 'kz_admin_sess';
 
 $configPath = __DIR__ . '/config.php';
 if (!is_file($configPath) && basename(dirname(__DIR__, 2)) === 'hostinger-export') {
@@ -173,25 +176,156 @@ function base64UrlEncode(string $bin): string
     return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
 }
 
-function signAdminSessionToken(string $email, array $cfg): string
+function isHttpsRequest(): bool
 {
+    $https = $_SERVER['HTTPS'] ?? '';
+    $xfProto = strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+    $xfSsl = strtolower((string)($_SERVER['HTTP_X_FORWARDED_SSL'] ?? ''));
+    return ($https !== '' && strtolower($https) !== 'off') || strpos($xfProto, 'https') !== false || $xfSsl === 'on';
+}
+
+function issueAdminCookie(string $token): void
+{
+    $secure = isHttpsRequest();
+    $attrs = [
+        ADMIN_COOKIE_NAME . '=' . rawurlencode($token),
+        'Path=/api',
+        'Max-Age=43200',
+        'HttpOnly',
+    ];
+    if ($secure) {
+        $attrs[] = 'SameSite=None';
+        $attrs[] = 'Secure';
+        $attrs[] = 'Partitioned';
+    } else {
+        $attrs[] = 'SameSite=Lax';
+    }
+    header('Set-Cookie: ' . implode('; ', $attrs), false);
+}
+
+function clearAdminCookie(): void
+{
+    $secure = isHttpsRequest();
+    $attrs = [
+        ADMIN_COOKIE_NAME . '=',
+        'Path=/api',
+        'Max-Age=0',
+        'HttpOnly',
+    ];
+    if ($secure) {
+        $attrs[] = 'SameSite=None';
+        $attrs[] = 'Secure';
+        $attrs[] = 'Partitioned';
+    } else {
+        $attrs[] = 'SameSite=Lax';
+    }
+    header('Set-Cookie: ' . implode('; ', $attrs), false);
+}
+
+function verifySameOriginHeader(): bool
+{
+    $rawHost = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '');
+    $hostHdr = strtolower(trim(explode(',', $rawHost)[0]));
+    if ($hostHdr === '') {
+        return true;
+    }
+    $origin = trim((string)($_SERVER['HTTP_ORIGIN'] ?? ''));
+    if ($origin !== '') {
+        $parsed = parse_url($origin);
+        if (!is_array($parsed) || empty($parsed['host'])) {
+            return false;
+        }
+        $oHost = strtolower((string)$parsed['host'] . (isset($parsed['port']) ? ':' . $parsed['port'] : ''));
+        return strcasecmp($oHost, $hostHdr) === 0;
+    }
+    $referer = trim((string)($_SERVER['HTTP_REFERER'] ?? ''));
+    if ($referer !== '') {
+        $parsed = parse_url($referer);
+        if (!is_array($parsed) || empty($parsed['host'])) {
+            return false;
+        }
+        $rHost = strtolower((string)$parsed['host'] . (isset($parsed['port']) ? ':' . $parsed['port'] : ''));
+        return strcasecmp($rHost, $hostHdr) === 0;
+    }
+    return true;
+}
+
+function getRevokedJtiPath(): string
+{
+    return rtrim(sys_get_temp_dir(), '/\\') . '/kz_revoked_jtis.json';
+}
+
+function loadRevokedJtis(): array
+{
+    $path = getRevokedJtiPath();
+    if (!is_file($path)) {
+        return [];
+    }
+    $raw = @file_get_contents($path);
+    $decoded = $raw ? json_decode($raw, true) : null;
+    if (!is_array($decoded)) {
+        return [];
+    }
+    $now = time();
+    $clean = [];
+    foreach ($decoded as $jti => $exp) {
+        if (is_string($jti) && is_numeric($exp) && (int)$exp > $now) {
+            $clean[$jti] = (int)$exp;
+        }
+    }
+    return $clean;
+}
+
+function isJtiRevoked(string $jti): bool
+{
+    if ($jti === '') {
+        return false;
+    }
+    $map = loadRevokedJtis();
+    return isset($map[$jti]);
+}
+
+function revokeJti(string $jti, int $exp): void
+{
+    if ($jti === '') {
+        return;
+    }
+    $map = loadRevokedJtis();
+    $map[$jti] = max(time() + 60, $exp);
+    @file_put_contents(getRevokedJtiPath(), json_encode($map), LOCK_EX);
+}
+
+function signAdminSessionToken(string $email, array $cfg, string $authMode = 'password', int $sessionVersion = 1): array
+{
+    $jti = bin2hex(random_bytes(16));
+    $csrf = base64UrlEncode(random_bytes(24));
+    $exp = time() + 43200;
     $payload = json_encode([
         'email' => strtolower(trim($email)),
         'role' => 'owner',
-        'exp' => time() + 43200,
+        'authMode' => $authMode === 'firebase' ? 'firebase' : 'password',
+        'jti' => $jti,
+        'ver' => max(1, $sessionVersion),
+        'csrf' => $csrf,
+        'exp' => $exp,
     ], JSON_UNESCAPED_SLASHES);
     $payloadB64 = base64UrlEncode((string)$payload);
     $sig = hash_hmac('sha256', $payloadB64, getEncKeyBytes($cfg), true);
-    return 'kzadm.v1.' . $payloadB64 . '.' . base64UrlEncode($sig);
+    return [
+        'token' => 'kzadm.v2.' . $payloadB64 . '.' . base64UrlEncode($sig),
+        'csrf' => $csrf,
+        'jti' => $jti,
+        'exp' => $exp,
+    ];
 }
 
-function verifyAdminSessionToken(string $token, array $cfg): ?array
+function verifyAdminSessionToken(string $token, array $cfg, int $minVersion = 1): ?array
 {
     $parts = explode('.', $token);
-    if (count($parts) !== 4 || $parts[0] !== 'kzadm' || $parts[1] !== 'v1') {
+    if (count($parts) !== 4 || $parts[0] !== 'kzadm' || !in_array($parts[1], ['v1', 'v2'], true)) {
         return null;
     }
-    [$p0, $p1, $payloadB64, $sigB64] = $parts;
+    [, $verTag, $payloadB64, $sigB64] = $parts;
     $sig = base64UrlDecode($sigB64);
     if ($sig === '') {
         return null;
@@ -212,7 +346,37 @@ function verifyAdminSessionToken(string $token, array $cfg): ?array
     if (!isset($payload['exp']) || (int)$payload['exp'] <= time()) {
         return null;
     }
-    return ['email' => $email, 'authMode' => 'password'];
+    $jti = (string)($payload['jti'] ?? '');
+    $ver = (int)($payload['ver'] ?? 1);
+    $csrf = (string)($payload['csrf'] ?? '');
+    if ($verTag === 'v2') {
+        if ($jti === '' || $csrf === '' || $ver < $minVersion || isJtiRevoked($jti)) {
+            return null;
+        }
+    }
+    return [
+        'email' => $email,
+        'authMode' => ($payload['authMode'] ?? '') === 'firebase' ? 'firebase' : 'password',
+        'jti' => $jti,
+        'ver' => $ver,
+        'csrf' => $csrf,
+        'exp' => (int)$payload['exp'],
+    ];
+}
+
+function hashAdminPassword(string $password): string
+{
+    if (defined('PASSWORD_ARGON2ID')) {
+        $h = @password_hash($password, PASSWORD_ARGON2ID);
+        if (is_string($h) && $h !== '') {
+            return $h;
+        }
+    }
+    $h = password_hash($password, PASSWORD_BCRYPT, ['cost' => 12]);
+    if (!is_string($h) || $h === '') {
+        sendJson(500, ['error' => 'Failed to hash admin password securely.']);
+    }
+    return $h;
 }
 
 function verifyAdminPasswordHash(string $password, string $storedHash): bool
@@ -337,13 +501,13 @@ function verifyTokenViaIdentityToolkit(string $token, array $cfg): ?array
     return ['email' => $email, 'authMode' => 'firebase'];
 }
 
-function verifyAdminToken(string $token, array $cfg): ?array
+function verifyAdminToken(string $token, array $cfg, int $minVersion = 1): ?array
 {
     if ($token === '') {
         return null;
     }
-    if (strpos($token, 'kzadm.v1.') === 0) {
-        return verifyAdminSessionToken($token, $cfg);
+    if (strpos($token, 'kzadm.v1.') === 0 || strpos($token, 'kzadm.v2.') === 0) {
+        return verifyAdminSessionToken($token, $cfg, $minVersion);
     }
 
     $projectId = trim((string)($cfg['FIREBASE_PROJECT_ID'] ?? ''));
@@ -382,7 +546,7 @@ function verifyAdminToken(string $token, array $cfg): ?array
                 if (is_string($certPem) && $certPem !== '') {
                     $pubKey = openssl_pkey_get_public($certPem);
                     if ($pubKey !== false && openssl_verify("{$headerB64}.{$payloadB64}", $sig, $pubKey, OPENSSL_ALGO_SHA256) === 1) {
-                        return ['email' => $email, 'authMode' => 'firebase'];
+                        return ['email' => $email, 'authMode' => 'firebase', 'csrf' => '', 'jti' => '', 'ver' => 1, 'exp' => (int)$payload['exp']];
                     }
                 }
             }
@@ -392,23 +556,67 @@ function verifyAdminToken(string $token, array $cfg): ?array
     return verifyTokenViaIdentityToolkit($token, $cfg);
 }
 
-function requireAdmin(array $cfg): array
+function getSessionVersion(PDO $pdo): int
 {
+    try {
+        $row = getSettingsRow($pdo);
+        return max(1, (int)($row['admin_session_version'] ?? 1));
+    } catch (Throwable $e) {
+        return 1;
+    }
+}
+
+function resolveAdminSession(array $cfg, PDO $pdo): array
+{
+    $minVersion = getSessionVersion($pdo);
+    $cookieTok = trim((string)($_COOKIE[ADMIN_COOKIE_NAME] ?? ''));
     $hdr = getAuthorizationHeader();
-    $token = '';
+    $headerTok = '';
     if (stripos($hdr, 'Bearer ') === 0) {
-        $token = trim(substr($hdr, 7));
+        $headerTok = trim(substr($hdr, 7));
     } elseif (!empty($_SERVER['HTTP_X_ADMIN_TOKEN'])) {
-        $token = trim((string)$_SERVER['HTTP_X_ADMIN_TOKEN']);
+        $headerTok = trim((string)$_SERVER['HTTP_X_ADMIN_TOKEN']);
     }
-    if ($token === '') {
-        sendJson(401, ['error' => 'Unauthorized: missing token']);
+
+    if ($cookieTok !== '') {
+        $verified = verifyAdminToken($cookieTok, $cfg, $minVersion);
+        if ($verified !== null) {
+            return ['ok' => true, 'viaCookie' => true, 'claims' => $verified];
+        }
+        if ($headerTok === '') {
+            return ['ok' => false, 'viaCookie' => true, 'claims' => null];
+        }
     }
-    $verified = verifyAdminToken($token, $cfg);
-    if ($verified === null) {
+
+    if ($headerTok !== '') {
+        $verified = verifyAdminToken($headerTok, $cfg, $minVersion);
+        if ($verified !== null) {
+            return ['ok' => true, 'viaCookie' => false, 'claims' => $verified];
+        }
+    }
+
+    return ['ok' => false, 'viaCookie' => false, 'claims' => null];
+}
+
+function requireAdmin(array $cfg, PDO $pdo): array
+{
+    $sess = resolveAdminSession($cfg, $pdo);
+    if (empty($sess['ok']) || empty($sess['claims'])) {
         sendJson(401, ['error' => 'Unauthorized: owner sign-in required']);
     }
-    return $verified;
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    $isMutating = !in_array($method, ['GET', 'HEAD', 'OPTIONS'], true);
+    if ($isMutating && !empty($sess['viaCookie'])) {
+        if (!verifySameOriginHeader()) {
+            sendJson(403, ['error' => 'Forbidden: cross-origin admin request blocked.']);
+        }
+        $csrfHdr = trim((string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''));
+        $expectedCsrf = (string)($sess['claims']['csrf'] ?? '');
+        if ($expectedCsrf === '' || $csrfHdr === '' || !hash_equals($expectedCsrf, $csrfHdr)) {
+            sendJson(403, ['error' => 'Forbidden: invalid or missing CSRF token.']);
+        }
+    }
+    return $sess['claims'];
 }
 
 function ensureDatabaseSchema(PDO $pdo): void
@@ -437,7 +645,22 @@ function ensureDatabaseSchema(PDO $pdo): void
               `facebook_pixel_enabled` TINYINT(1) NOT NULL DEFAULT 1,
               `facebook_pixel_id` VARCHAR(32) NOT NULL DEFAULT '',
               `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '',
+              `admin_session_version` INT NOT NULL DEFAULT 1,
+              `categories_seeded` TINYINT(1) NOT NULL DEFAULT 0,
               `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `categories` (
+              `slug` VARCHAR(64) NOT NULL PRIMARY KEY,
+              `label` VARCHAR(80) NOT NULL,
+              `color_theme` VARCHAR(16) NOT NULL DEFAULT 'yellow',
+              `sort_order` INT NOT NULL DEFAULT 0,
+              `show_on_home` TINYINT(1) NOT NULL DEFAULT 1,
+              `hidden` TINYINT(1) NOT NULL DEFAULT 0,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              KEY `idx_cat_sort` (`hidden`, `sort_order`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         ");
         $pdo->exec("
@@ -513,6 +736,28 @@ function ensureDatabaseSchema(PDO $pdo): void
         }
         if (!isset($colSet['admin_pass_hash'])) {
             $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '' AFTER `facebook_pixel_id`");
+        }
+        if (!isset($colSet['admin_session_version'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `admin_session_version` INT NOT NULL DEFAULT 1 AFTER `admin_pass_hash`");
+        }
+        if (!isset($colSet['categories_seeded'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `categories_seeded` TINYINT(1) NOT NULL DEFAULT 0 AFTER `admin_session_version`");
+        }
+
+        $pdo->exec("INSERT IGNORE INTO store_settings (id, active_gateway, cashfree_enabled, cashfree_env, facebook_pixel_enabled, admin_session_version, categories_seeded) VALUES (1, 'cashfree', 1, 'production', 1, 1, 0)");
+        $seeded = (int)$pdo->query('SELECT categories_seeded FROM store_settings WHERE id = 1 LIMIT 1')->fetchColumn();
+        if ($seeded === 0) {
+            $catCount = (int)$pdo->query('SELECT COUNT(*) FROM categories')->fetchColumn();
+            if ($catCount === 0) {
+                $pdo->exec("
+                    INSERT IGNORE INTO `categories` (`slug`, `label`, `color_theme`, `sort_order`, `show_on_home`, `hidden`) VALUES
+                    ('shirt-short', 'Shirt & Short', 'yellow', 1, 1, 0),
+                    ('boys-sets', 'boys-sets', 'teal', 2, 1, 0),
+                    ('hoodie-set', 'Hoodie Set', 'blush', 3, 1, 0),
+                    ('girls-set', 'girls-set', 'coral', 4, 1, 0)
+                ");
+            }
+            $pdo->exec('UPDATE store_settings SET categories_seeded = 1 WHERE id = 1');
         }
     } catch (Throwable $e) {
         // Ignore schema migration errors if DB permissions are restricted; queries below will report cleanly
@@ -933,6 +1178,106 @@ function getAppOrigin(array $cfg): string
     return "{$scheme}://{$host}";
 }
 
+function sanitizeCategorySlug(string $raw): string
+{
+    $slug = strtolower(trim($raw));
+    $slug = (string)preg_replace('/[^a-z0-9-]+/', '-', $slug);
+    $slug = trim($slug, '-');
+    return substr($slug, 0, 60);
+}
+
+function getEffectiveCategories(PDO $pdo, bool $visibleOnly = false): array
+{
+    $sql = $visibleOnly
+        ? 'SELECT * FROM categories WHERE hidden = 0 ORDER BY sort_order ASC, created_at ASC'
+        : 'SELECT * FROM categories ORDER BY sort_order ASC, created_at ASC';
+    $rows = $pdo->query($sql)->fetchAll();
+    $out = [];
+    foreach ($rows as $r) {
+        $theme = (string)($r['color_theme'] ?? 'yellow');
+        if (!in_array($theme, ['yellow', 'teal', 'blush', 'coral'], true)) {
+            $theme = 'yellow';
+        }
+        $out[] = [
+            'slug' => (string)$r['slug'],
+            'label' => (string)$r['label'],
+            'colorTheme' => $theme,
+            'sortOrder' => (int)$r['sort_order'],
+            'showOnHome' => (bool)((int)$r['show_on_home']),
+            'hidden' => (bool)((int)$r['hidden']),
+        ];
+    }
+    return $out;
+}
+
+function isSafeImageUrl(string $url): bool
+{
+    $u = trim($url);
+    if ($u === '' || strlen($u) > 600 || strpos($u, '..') !== false) {
+        return false;
+    }
+    return strpos($u, '/assets/') === 0 || (bool)preg_match('#^https?://#i', $u);
+}
+
+function sanitizeImageArray($rawImages, $fallbackSingle = null): array
+{
+    $list = [];
+    if (is_array($rawImages)) {
+        foreach ($rawImages as $item) {
+            if (is_string($item) && isSafeImageUrl($item)) {
+                $clean = trim($item);
+                if (!in_array($clean, $list, true)) {
+                    $list[] = $clean;
+                }
+            }
+            if (count($list) >= 10) {
+                break;
+            }
+        }
+    }
+    if (count($list) === 0 && is_string($fallbackSingle) && isSafeImageUrl($fallbackSingle)) {
+        $list[] = trim($fallbackSingle);
+    }
+    return $list;
+}
+
+function sanitizeSizesArray($rawSizes): ?array
+{
+    if (!is_array($rawSizes)) {
+        return null;
+    }
+    $cleaned = [];
+    foreach ($rawSizes as $s) {
+        $val = substr(trim((string)$s), 0, 32);
+        if ($val !== '' && !in_array($val, $cleaned, true)) {
+            $cleaned[] = $val;
+        }
+        if (count($cleaned) >= 20) {
+            break;
+        }
+    }
+    return count($cleaned) > 0 ? $cleaned : null;
+}
+
+function buildDescriptionBlocks($rawDesc): ?array
+{
+    if (!is_string($rawDesc)) {
+        return null;
+    }
+    $lines = preg_split('/\R+/', $rawDesc) ?: [];
+    $blocks = [];
+    foreach ($lines as $line) {
+        $t = trim($line);
+        if ($t !== '') {
+            $blocks[] = ['type' => 'p', 'text' => substr($t, 0, 800)];
+        }
+        if (count($blocks) >= 12) {
+            break;
+        }
+    }
+    return count($blocks) > 0 ? $blocks : null;
+}
+
 // Parse normalized path (strip query string and leading /api)
 $reqUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
 $pathOnly = (string)(parse_url($reqUri, PHP_URL_PATH) ?? '/');
@@ -954,13 +1299,41 @@ if ($method === 'GET' && $route === '/payments/config') {
     sendJson(200, getPublicGatewayPayload($pdo, $cfg));
 }
 
-// 2. Public Product Catalog
+// 1b. Public Categories
+if ($method === 'GET' && $route === '/categories') {
+    sendJson(200, ['categories' => getEffectiveCategories($pdo, true)]);
+}
+
+// 2. Public Product Catalog (includes dynamic categories & ETag revalidation)
 if ($method === 'GET' && $route === '/products') {
     $isSummary = (($_GET['view'] ?? '') === 'summary');
+    $visibleCats = getEffectiveCategories($pdo, true);
+    $catLabelMap = [];
+    foreach ($visibleCats as $c) {
+        $catLabelMap[$c['slug']] = $c['label'];
+    }
     $stmt = $pdo->query('SELECT * FROM products WHERE hidden = 0 ORDER BY is_custom DESC, cat_order ASC, home_order ASC');
     $rows = $stmt->fetchAll();
-    $list = array_map(fn($r) => rowToProduct($r, $isSummary), $rows);
-    sendJson(200, ['products' => $list]);
+    $list = array_map(function ($r) use ($isSummary, $catLabelMap) {
+        $p = rowToProduct($r, $isSummary);
+        if (isset($catLabelMap[$p['category']])) {
+            $p['categoryLabel'] = $catLabelMap[$p['category']];
+        }
+        return $p;
+    }, $rows);
+    $payload = ['products' => $list, 'categories' => $visibleCats];
+    $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $etag = '"' . substr(sha1((string)$json), 0, 16) . '"';
+    if (($_SERVER['HTTP_IF_NONE_MATCH'] ?? '') === $etag) {
+        header('ETag: ' . $etag);
+        header('Cache-Control: public, no-cache, must-revalidate');
+        http_response_code(304);
+        exit;
+    }
+    header('ETag: ' . $etag);
+    header('Cache-Control: public, no-cache, must-revalidate');
+    echo $json;
+    exit;
 }
 
 // 3. Public Single Product Detail
@@ -971,7 +1344,14 @@ if ($method === 'GET' && preg_match('#^/products/([a-zA-Z0-9_-]{1,80})$#', $rout
     if (!$row) {
         sendJson(404, ['error' => 'Product not found']);
     }
-    sendJson(200, ['product' => rowToProduct($row, false)]);
+    $prod = rowToProduct($row, false);
+    $catStmt = $pdo->prepare('SELECT label FROM categories WHERE slug = ? LIMIT 1');
+    $catStmt->execute([$prod['category']]);
+    $catLbl = $catStmt->fetchColumn();
+    if (is_string($catLbl) && $catLbl !== '') {
+        $prod['categoryLabel'] = $catLbl;
+    }
+    sendJson(200, ['product' => $prod]);
 }
 
 // 4. Authoritative Checkout Create Order
@@ -1499,15 +1879,21 @@ if ($method === 'POST' && $route === '/chat/send') {
     ]);
 }
 
-// 11. Owner-Only Admin APIs
+// 11. Owner-Only Admin APIs (HttpOnly cookie + CSRF + Argon2id/bcrypt + Firebase Google ID Token)
 if ($method === 'GET' && $route === '/admin/status') {
     $row = getSettingsRow($pdo);
     $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
     $storedHash = trim((string)($row['admin_pass_hash'] ?? '')) ?: trim((string)($cfg['ADMIN_PASS_HASH'] ?? ''));
+    $sess = resolveAdminSession($cfg, $pdo);
     sendJson(200, [
         'configured' => true,
         'ownerOnly' => true,
         'passwordLoginEnabled' => $storedHash !== '',
+        'bootstrapAllowed' => $storedHash === '',
+        'authenticated' => !empty($sess['ok']),
+        'adminEmail' => !empty($sess['ok']) ? ($sess['claims']['email'] ?? null) : null,
+        'authMode' => !empty($sess['ok']) ? ($sess['claims']['authMode'] ?? 'firebase') : null,
+        'csrfToken' => !empty($sess['ok']) ? ($sess['claims']['csrf'] ?? null) : null,
         'backend' => 'hostinger-mysql',
         'dbConnected' => true,
         'ownerEmail' => $ownerEmail,
@@ -1515,6 +1901,9 @@ if ($method === 'GET' && $route === '/admin/status') {
 }
 
 if ($method === 'POST' && $route === '/admin/login') {
+    if (!verifySameOriginHeader()) {
+        sendJson(403, ['error' => 'Forbidden: cross-origin login blocked.']);
+    }
     $ip = preg_replace('/[^a-zA-Z0-9._-]/', '_', (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
     $rlFile = rtrim(sys_get_temp_dir(), '/\\') . '/kz_adm_rl_' . sha1($ip) . '.json';
     $now = time();
@@ -1538,7 +1927,7 @@ if ($method === 'POST' && $route === '/admin/login') {
     $row = getSettingsRow($pdo);
     $storedHash = trim((string)($row['admin_pass_hash'] ?? '')) ?: trim((string)($cfg['ADMIN_PASS_HASH'] ?? ''));
     if ($storedHash === '') {
-        sendJson(503, ['error' => 'Owner password login is not configured yet. Sign in with Google or set Owner Admin Password in /hostinger Ready-ZIP Builder.']);
+        sendJson(503, ['error' => 'Owner password is not set yet. Claim your password below or sign in with Google.']);
     }
 
     if ($email === '' || !hash_equals($ownerEmail, $email) || !verifyAdminPasswordHash($password, $storedHash)) {
@@ -1548,18 +1937,129 @@ if ($method === 'POST' && $route === '/admin/login') {
     }
 
     @unlink($rlFile);
-    $token = signAdminSessionToken($ownerEmail, $cfg);
+    $issued = signAdminSessionToken($ownerEmail, $cfg, 'password', max(1, (int)($row['admin_session_version'] ?? 1)));
+    issueAdminCookie($issued['token']);
     sendJson(200, [
         'ok' => true,
-        'token' => $token,
         'email' => $ownerEmail,
         'authMode' => 'password',
+        'csrfToken' => $issued['csrf'],
         'expiresIn' => 43200,
     ]);
 }
 
+if ($method === 'POST' && $route === '/admin/session') {
+    if (!verifySameOriginHeader()) {
+        sendJson(403, ['error' => 'Forbidden: cross-origin request blocked.']);
+    }
+    $hdr = getAuthorizationHeader();
+    $token = stripos($hdr, 'Bearer ') === 0 ? trim(substr($hdr, 7)) : '';
+    if ($token === '') {
+        sendJson(401, ['error' => 'Missing Google ID token.']);
+    }
+    $verified = verifyAdminToken($token, $cfg, getSessionVersion($pdo));
+    if ($verified === null) {
+        sendJson(401, ['error' => 'Unauthorized: owner sign-in required']);
+    }
+    $issued = signAdminSessionToken($verified['email'], $cfg, 'firebase', getSessionVersion($pdo));
+    issueAdminCookie($issued['token']);
+    sendJson(200, [
+        'ok' => true,
+        'email' => $verified['email'],
+        'authMode' => 'firebase',
+        'csrfToken' => $issued['csrf'],
+        'expiresIn' => 43200,
+    ]);
+}
+
+if ($method === 'POST' && $route === '/admin/bootstrap-password') {
+    if (!verifySameOriginHeader()) {
+        sendJson(403, ['error' => 'Forbidden: cross-origin request blocked.']);
+    }
+    $row = getSettingsRow($pdo);
+    $existing = trim((string)($row['admin_pass_hash'] ?? '')) ?: trim((string)($cfg['ADMIN_PASS_HASH'] ?? ''));
+    if ($existing !== '') {
+        sendJson(403, ['error' => 'Admin password is already configured.']);
+    }
+    $body = getJsonBody();
+    $email = strtolower(trim((string)($body['email'] ?? '')));
+    $password = (string)($body['password'] ?? '');
+    $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
+    if ($email === '' || !hash_equals($ownerEmail, $email)) {
+        sendJson(403, ['error' => "Only owner email ({$ownerEmail}) can claim /admin."]);
+    }
+    if (strlen($password) < 8 || strlen($password) > 128) {
+        sendJson(400, ['error' => 'Password must be between 8 and 128 characters.']);
+    }
+    $hash = hashAdminPassword($password);
+    $nextVer = max(1, (int)($row['admin_session_version'] ?? 1)) + 1;
+    $pdo->prepare('UPDATE store_settings SET admin_pass_hash = ?, admin_session_version = ? WHERE id = 1')->execute([$hash, $nextVer]);
+    $issued = signAdminSessionToken($ownerEmail, $cfg, 'password', $nextVer);
+    issueAdminCookie($issued['token']);
+    sendJson(200, [
+        'ok' => true,
+        'email' => $ownerEmail,
+        'authMode' => 'password',
+        'csrfToken' => $issued['csrf'],
+        'expiresIn' => 43200,
+    ]);
+}
+
+if ($method === 'POST' && $route === '/admin/logout') {
+    if (!verifySameOriginHeader()) {
+        sendJson(403, ['error' => 'Forbidden']);
+    }
+    $sess = resolveAdminSession($cfg, $pdo);
+    if (!empty($sess['ok']) && !empty($sess['viaCookie'])) {
+        $csrfHdr = trim((string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''));
+        $expectedCsrf = (string)($sess['claims']['csrf'] ?? '');
+        if ($expectedCsrf === '' || $csrfHdr === '' || !hash_equals($expectedCsrf, $csrfHdr)) {
+            sendJson(403, ['error' => 'Forbidden: invalid CSRF token.']);
+        }
+        if (!empty($sess['claims']['jti'])) {
+            revokeJti((string)$sess['claims']['jti'], (int)($sess['claims']['exp'] ?? (time() + 43200)));
+        }
+    }
+    clearAdminCookie();
+    sendJson(200, ['ok' => true]);
+}
+
+if ($method === 'POST' && $route === '/admin/logout-all') {
+    requireAdmin($cfg, $pdo);
+    $pdo->exec('UPDATE store_settings SET admin_session_version = admin_session_version + 1 WHERE id = 1');
+    clearAdminCookie();
+    sendJson(200, ['ok' => true]);
+}
+
+if ($method === 'PUT' && $route === '/admin/security/password') {
+    $claims = requireAdmin($cfg, $pdo);
+    $body = getJsonBody();
+    $currentPassword = (string)($body['currentPassword'] ?? '');
+    $newPassword = (string)($body['newPassword'] ?? '');
+    if (strlen($newPassword) < 8 || strlen($newPassword) > 128) {
+        sendJson(400, ['error' => 'New password must be between 8 and 128 characters.']);
+    }
+    $row = getSettingsRow($pdo);
+    $existingHash = trim((string)($row['admin_pass_hash'] ?? '')) ?: trim((string)($cfg['ADMIN_PASS_HASH'] ?? ''));
+    if ($existingHash !== '' && ($claims['authMode'] ?? '') === 'password') {
+        if ($currentPassword === '' || !verifyAdminPasswordHash($currentPassword, $existingHash)) {
+            sendJson(401, ['error' => 'Current password is incorrect.']);
+        }
+    }
+    $hash = hashAdminPassword($newPassword);
+    $nextVer = max(1, (int)($row['admin_session_version'] ?? 1)) + 1;
+    $pdo->prepare('UPDATE store_settings SET admin_pass_hash = ?, admin_session_version = ? WHERE id = 1')->execute([$hash, $nextVer]);
+    $issued = signAdminSessionToken($claims['email'], $cfg, 'password', $nextVer);
+    issueAdminCookie($issued['token']);
+    sendJson(200, [
+        'ok' => true,
+        'message' => 'Admin password updated (hashed securely) and active session rotated.',
+        'csrfToken' => $issued['csrf'],
+    ]);
+}
+
 if ($method === 'GET' && $route === '/admin/cashfree') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $cf = getEffectiveCashfree($pdo, $cfg);
     sendJson(200, [
         'enabled' => $cf['enabled'],
@@ -1573,7 +2073,7 @@ if ($method === 'GET' && $route === '/admin/cashfree') {
 }
 
 if ($method === 'PUT' && $route === '/admin/cashfree') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $body = getJsonBody();
     $cur = getEffectiveCashfree($pdo, $cfg);
     $appId = isset($body['appId']) ? trim((string)$body['appId']) : $cur['appId'];
@@ -1607,7 +2107,7 @@ if ($method === 'PUT' && $route === '/admin/cashfree') {
 }
 
 if ($method === 'POST' && $route === '/admin/cashfree/test') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $cf = getEffectiveCashfree($pdo, $cfg);
     if (!$cf['configured']) {
         sendJson(400, ['ok' => false, 'error' => 'Public Key (App ID) and Secret Key are required.']);
@@ -1644,12 +2144,12 @@ if ($method === 'POST' && $route === '/admin/cashfree/test') {
 }
 
 if ($method === 'GET' && $route === '/admin/pixel') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     sendJson(200, getEffectivePixel($pdo, $cfg));
 }
 
 if ($method === 'PUT' && $route === '/admin/pixel') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $body = getJsonBody();
     $rawId = trim((string)($body['pixelId'] ?? ''));
     $enabled = isset($body['enabled']) ? (bool)$body['enabled'] : true;
@@ -1662,14 +2162,14 @@ if ($method === 'PUT' && $route === '/admin/pixel') {
 }
 
 if ($method === 'GET' && $route === '/admin/orders') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $stmt = $pdo->query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200');
     $orders = array_map('rowToOrder', $stmt->fetchAll());
     sendJson(200, ['orders' => $orders]);
 }
 
 if ($method === 'PATCH' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $id = $m[1];
     $body = getJsonBody();
     $nextStatus = trim((string)($body['status'] ?? ''));
@@ -1698,7 +2198,7 @@ if ($method === 'PATCH' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})$#',
 }
 
 if ($method === 'POST' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})/sync-payment$#', $route, $m)) {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $id = $m[1];
     $stmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? OR order_ref = ? LIMIT 1');
     $stmt->execute([$id, $id]);
@@ -1725,7 +2225,7 @@ if ($method === 'POST' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})/sync
 }
 
 if ($method === 'GET' && $route === '/admin/chats') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $stmt = $pdo->query('SELECT id, phone, customer_name AS customerName, sender, body, created_at AS createdAt FROM chat_messages ORDER BY created_at ASC LIMIT 500');
     $msgs = array_map(function ($m) {
         $m['createdAt'] = gmdate('c', strtotime((string)$m['createdAt']) ?: time());
@@ -1735,7 +2235,7 @@ if ($method === 'GET' && $route === '/admin/chats') {
 }
 
 if ($method === 'POST' && $route === '/admin/chats/reply') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $body = getJsonBody();
     $phone = substr((string)preg_replace('/\D+/', '', (string)($body['phone'] ?? '')), -10);
     $msgBody = substr(trim((string)($body['body'] ?? '')), 0, 1000);
@@ -1760,45 +2260,213 @@ if ($method === 'POST' && $route === '/admin/chats/reply') {
     ]);
 }
 
-$CATEGORY_LABELS = [
-    'shirt-short' => 'Shirt & Short',
-    'boys-sets' => 'boys-sets',
-    'hoodie-set' => 'Hoodie Set',
-    'girls-set' => 'girls-set',
-];
+// Category Management APIs
+if ($method === 'GET' && $route === '/admin/categories') {
+    requireAdmin($cfg, $pdo);
+    sendJson(200, ['categories' => getEffectiveCategories($pdo, false)]);
+}
+
+if ($method === 'POST' && $route === '/admin/categories') {
+    requireAdmin($cfg, $pdo);
+    $body = getJsonBody();
+    $label = substr(trim((string)($body['label'] ?? '')), 0, 64);
+    $slug = sanitizeCategorySlug((string)($body['slug'] ?? $label));
+    $theme = in_array(($body['colorTheme'] ?? ''), ['yellow', 'teal', 'blush', 'coral'], true) ? (string)$body['colorTheme'] : 'yellow';
+    $sortOrder = isset($body['sortOrder']) && is_numeric($body['sortOrder'])
+        ? (int)round((float)$body['sortOrder'])
+        : (count(getEffectiveCategories($pdo, false)) + 1);
+    $showOnHome = isset($body['showOnHome']) ? (bool)$body['showOnHome'] : true;
+
+    if (strlen($label) < 2 || strlen($slug) < 2) {
+        sendJson(400, ['error' => 'Category label (min 2 chars) and valid slug required.']);
+    }
+    $chk = $pdo->prepare('SELECT slug FROM categories WHERE slug = ? LIMIT 1');
+    $chk->execute([$slug]);
+    if ($chk->fetch()) {
+        sendJson(409, ['error' => "Category \"{$slug}\" already exists."]);
+    }
+    $pdo->prepare('INSERT INTO categories (slug, label, color_theme, sort_order, show_on_home, hidden) VALUES (?, ?, ?, ?, ?, 0)')
+        ->execute([$slug, $label, $theme, $sortOrder, $showOnHome ? 1 : 0]);
+    sendJson(200, [
+        'category' => ['slug' => $slug, 'label' => $label, 'colorTheme' => $theme, 'sortOrder' => $sortOrder, 'showOnHome' => $showOnHome, 'hidden' => false],
+        'categories' => getEffectiveCategories($pdo, false),
+    ]);
+}
+
+if ($method === 'PATCH' && preg_match('#^/admin/categories/([a-z0-9-]{2,64})$#', $route, $m)) {
+    requireAdmin($cfg, $pdo);
+    $slug = $m[1];
+    $chk = $pdo->prepare('SELECT * FROM categories WHERE slug = ? LIMIT 1');
+    $chk->execute([$slug]);
+    $row = $chk->fetch();
+    if (!$row) {
+        sendJson(404, ['error' => 'Category not found']);
+    }
+    $body = getJsonBody();
+    $label = (isset($body['label']) && strlen(trim((string)$body['label'])) >= 2) ? substr(trim((string)$body['label']), 0, 64) : (string)$row['label'];
+    $theme = in_array(($body['colorTheme'] ?? ''), ['yellow', 'teal', 'blush', 'coral'], true) ? (string)$body['colorTheme'] : (string)$row['color_theme'];
+    $sortOrder = isset($body['sortOrder']) && is_numeric($body['sortOrder']) ? (int)round((float)$body['sortOrder']) : (int)$row['sort_order'];
+    $showOnHome = isset($body['showOnHome']) ? (bool)$body['showOnHome'] : (bool)((int)$row['show_on_home']);
+    $hidden = isset($body['hidden']) ? (bool)$body['hidden'] : (bool)((int)$row['hidden']);
+
+    $pdo->prepare('UPDATE categories SET label = ?, color_theme = ?, sort_order = ?, show_on_home = ?, hidden = ? WHERE slug = ?')
+        ->execute([$label, $theme, $sortOrder, $showOnHome ? 1 : 0, $hidden ? 1 : 0, $slug]);
+    $pdo->prepare('UPDATE products SET category_label = ? WHERE category = ?')->execute([$label, $slug]);
+    sendJson(200, [
+        'category' => ['slug' => $slug, 'label' => $label, 'colorTheme' => $theme, 'sortOrder' => $sortOrder, 'showOnHome' => $showOnHome, 'hidden' => $hidden],
+        'categories' => getEffectiveCategories($pdo, false),
+    ]);
+}
+
+if ($method === 'DELETE' && preg_match('#^/admin/categories/([a-z0-9-]{2,64})$#', $route, $m)) {
+    requireAdmin($cfg, $pdo);
+    $slug = $m[1];
+    $allCats = getEffectiveCategories($pdo, false);
+    if (count($allCats) <= 1) {
+        sendJson(400, ['error' => 'At least one category must remain active.']);
+    }
+    $exists = false;
+    foreach ($allCats as $c) {
+        if ($c['slug'] === $slug) {
+            $exists = true;
+            break;
+        }
+    }
+    if (!$exists) {
+        sendJson(404, ['error' => 'Category not found']);
+    }
+    $body = getJsonBody();
+    $reassignSlug = sanitizeCategorySlug((string)($_GET['reassignTo'] ?? ($body['reassignTo'] ?? '')));
+    $fallbackCat = null;
+    foreach ($allCats as $c) {
+        if ($c['slug'] === $reassignSlug && $c['slug'] !== $slug) {
+            $fallbackCat = $c;
+            break;
+        }
+    }
+    if ($fallbackCat === null) {
+        foreach ($allCats as $c) {
+            if ($c['slug'] !== $slug) {
+                $fallbackCat = $c;
+                break;
+            }
+        }
+    }
+    $pdo->prepare('DELETE FROM categories WHERE slug = ?')->execute([$slug]);
+    if ($fallbackCat !== null) {
+        $pdo->prepare('UPDATE products SET category = ?, category_label = ? WHERE category = ?')
+            ->execute([$fallbackCat['slug'], $fallbackCat['label'], $slug]);
+    }
+    sendJson(200, ['ok' => true, 'categories' => getEffectiveCategories($pdo, false)]);
+}
+
+// Product Image Upload API (JPEG / PNG / WebP magic bytes + getimagesizefromstring, max 5MB)
+if ($method === 'POST' && $route === '/admin/uploads') {
+    requireAdmin($cfg, $pdo);
+    $body = getJsonBody();
+    $rawData = is_string($body['dataUrl'] ?? null)
+        ? $body['dataUrl']
+        : (is_string($body['dataBase64'] ?? null) ? $body['dataBase64'] : '');
+    if ($rawData === '') {
+        sendJson(400, ['error' => 'Missing image payload.']);
+    }
+    $b64 = trim((string)preg_replace('#^data:image/(?:jpeg|jpg|png|webp);base64,#i', '', $rawData));
+    if ($b64 === '' || strlen($b64) > 7500000) {
+        sendJson(400, ['error' => 'Image must be <= 5 MB in JPEG, PNG, or WebP format.']);
+    }
+    $bin = base64_decode($b64, true);
+    if (!is_string($bin) || strlen($bin) < 12 || strlen($bin) > 5 * 1024 * 1024) {
+        sendJson(400, ['error' => 'Invalid or oversized image file (max 5 MB).']);
+    }
+
+    $ext = '';
+    if (substr($bin, 0, 3) === "\xFF\xD8\xFF") {
+        $ext = 'jpg';
+    } elseif (substr($bin, 0, 8) === "\x89PNG\r\n\x1A\n") {
+        $ext = 'png';
+    } elseif (substr($bin, 0, 4) === 'RIFF' && substr($bin, 8, 4) === 'WEBP') {
+        $ext = 'webp';
+    }
+    $imgInfo = $ext !== '' ? @getimagesizefromstring($bin) : false;
+    $allowedTypes = [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP];
+    if ($ext === '' || !is_array($imgInfo) || !in_array($imgInfo[2] ?? 0, $allowedTypes, true)) {
+        sendJson(400, ['error' => 'Only real JPEG, PNG, and WebP images are allowed.']);
+    }
+
+    $uploadsDir = dirname(__DIR__) . '/assets/uploads';
+    if (!is_dir($uploadsDir) && !@mkdir($uploadsDir, 0755, true) && !is_dir($uploadsDir)) {
+        sendJson(500, ['error' => 'Could not create uploads directory on server.']);
+    }
+    $htaccessUpload = $uploadsDir . '/.htaccess';
+    if (!is_file($htaccessUpload)) {
+        @file_put_contents(
+            $htaccessUpload,
+            "<IfModule mod_php.c>\n  php_flag engine off\n</IfModule>\n<FilesMatch \"\\.(php|phtml|php3|php4|php5|phar|pl|py|jsp|asp|sh|cgi|svg|html|htm)$\">\n  Require all denied\n</FilesMatch>\n"
+        );
+    }
+    $fileName = 'prod_' . bin2hex(random_bytes(12)) . '.' . $ext;
+    $destPath = $uploadsDir . '/' . $fileName;
+    if (@file_put_contents($destPath, $bin) === false) {
+        sendJson(500, ['error' => 'Could not save uploaded image to server disk.']);
+    }
+    sendJson(200, ['ok' => true, 'url' => '/assets/uploads/' . $fileName, 'sizeBytes' => strlen($bin)]);
+}
 
 if ($method === 'GET' && $route === '/admin/products') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
+    $cats = getEffectiveCategories($pdo, false);
+    $catMap = [];
+    foreach ($cats as $c) {
+        $catMap[$c['slug']] = $c['label'];
+    }
     $stmt = $pdo->query('SELECT * FROM products ORDER BY is_custom DESC, cat_order ASC, home_order ASC');
-    $list = array_map(fn($r) => rowToProduct($r, false), $stmt->fetchAll());
-    sendJson(200, ['products' => $list]);
+    $list = array_map(function ($r) use ($catMap) {
+        $p = rowToProduct($r, false);
+        if (isset($catMap[$p['category']])) {
+            $p['categoryLabel'] = $catMap[$p['category']];
+        }
+        return $p;
+    }, $stmt->fetchAll());
+    sendJson(200, ['products' => $list, 'categories' => $cats]);
 }
 
 if ($method === 'POST' && $route === '/admin/products') {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $body = getJsonBody();
     $title = substr(trim((string)($body['title'] ?? '')), 0, 140);
-    $cat = isset($CATEGORY_LABELS[(string)($body['category'] ?? '')]) ? (string)$body['category'] : 'shirt-short';
-    $catLabel = $CATEGORY_LABELS[$cat];
+    $cats = getEffectiveCategories($pdo, false);
+    $reqCat = sanitizeCategorySlug((string)($body['category'] ?? ''));
+    $catObj = $cats[0] ?? ['slug' => 'shirt-short', 'label' => 'Shirt & Short'];
+    foreach ($cats as $c) {
+        if ($c['slug'] === $reqCat) {
+            $catObj = $c;
+            break;
+        }
+    }
     $price = (int)round((float)($body['price'] ?? 0));
     $mrp = max($price, (int)round((float)($body['mrp'] ?? $price)));
-    $image = trim((string)($body['image'] ?? ''));
+    $images = sanitizeImageArray($body['images'] ?? null, $body['image'] ?? null);
     $onHome = isset($body['onHome']) ? (bool)$body['onHome'] : true;
+    $hidden = isset($body['hidden']) ? (bool)$body['hidden'] : false;
+    $sizes = sanitizeSizesArray($body['sizes'] ?? null) ?? ['1-2 Years', '2-3 Years', '3-4 Years', '4-5 Years', '5-6 Years', '6-7 Years', '7-8 Years'];
+    $descBlocks = buildDescriptionBlocks($body['description'] ?? null) ?? [[
+        'type' => 'p',
+        'text' => 'Soft, breathable cotton-rich kids outfit crafted for all-day comfort and playful style.',
+    ]];
 
-    $safeImg = $image !== '' && (strpos($image, '/assets/') === 0 || preg_match('#^https?://#i', $image));
-    if (strlen($title) < 3 || $price < 1 || !$safeImg) {
-        sendJson(400, ['error' => 'Valid title (min 3 chars), price (>= 1), and image URL (/assets/... or https://...) required.']);
+    if (strlen($title) < 3 || $price < 1 || count($images) === 0) {
+        sendJson(400, ['error' => 'Valid title (min 3 chars), price (>= 1), and at least 1 valid image required.']);
     }
 
     $id = 'custom_' . bin2hex(random_bytes(6));
     $payload = [
         'id' => $id,
         'title' => $title,
-        'category' => $cat,
-        'categoryLabel' => $catLabel,
+        'category' => $catObj['slug'],
+        'categoryLabel' => $catObj['label'],
         'price' => $price,
         'mrp' => $mrp,
-        'images' => [$image],
+        'images' => $images,
         'rating' => 4.9,
         'reviewCount' => 18,
         'bars' => [88, 9, 2, 1, 0],
@@ -1810,39 +2478,37 @@ if ($method === 'POST' && $route === '/admin/products') {
             'title' => 'Lovely quality',
             'body' => 'Soft fabric and vibrant finish. Kids loved wearing it right away.',
         ]],
-        'sizes' => ['1-2 Years', '2-3 Years', '3-4 Years', '4-5 Years', '5-6 Years', '6-7 Years', '7-8 Years'],
+        'sizes' => $sizes,
         'colors' => [],
         'variants' => [],
-        'descriptionBlocks' => [[
-            'type' => 'p',
-            'text' => 'Soft, breathable cotton-rich kids outfit crafted for all-day comfort and playful style.',
-        ]],
+        'descriptionBlocks' => $descBlocks,
         'onHome' => $onHome,
         'homeOrder' => 0,
         'catOrder' => 0,
-        'hidden' => false,
+        'hidden' => $hidden,
         'isCustom' => true,
     ];
 
     $stmt = $pdo->prepare(
-        'INSERT INTO products (id, title, category, category_label, price, mrp, images_json, payload_json, on_home, home_order, cat_order, hidden, is_custom) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 1)'
+        'INSERT INTO products (id, title, category, category_label, price, mrp, images_json, payload_json, on_home, home_order, cat_order, hidden, is_custom) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 1)'
     );
     $stmt->execute([
         $id,
         $title,
-        $cat,
-        $catLabel,
+        $catObj['slug'],
+        $catObj['label'],
         $price,
         $mrp,
-        json_encode([$image], JSON_UNESCAPED_SLASHES),
+        json_encode($images, JSON_UNESCAPED_SLASHES),
         json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
         $onHome ? 1 : 0,
+        $hidden ? 1 : 0,
     ]);
     sendJson(200, ['product' => $payload]);
 }
 
 if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $id = $m[1];
     $stmt = $pdo->prepare('SELECT * FROM products WHERE id = ? LIMIT 1');
     $stmt->execute([$id]);
@@ -1862,9 +2528,15 @@ if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#
     if (isset($body['mrp']) && is_numeric($body['mrp']) && (float)$body['mrp'] >= 1) {
         $prod['mrp'] = max((int)$prod['price'], (int)round((float)$body['mrp']));
     }
-    if (isset($body['category']) && isset($CATEGORY_LABELS[(string)$body['category']])) {
-        $prod['category'] = (string)$body['category'];
-        $prod['categoryLabel'] = $CATEGORY_LABELS[$prod['category']];
+    if (isset($body['category'])) {
+        $reqCat = sanitizeCategorySlug((string)$body['category']);
+        foreach (getEffectiveCategories($pdo, false) as $c) {
+            if ($c['slug'] === $reqCat) {
+                $prod['category'] = $c['slug'];
+                $prod['categoryLabel'] = $c['label'];
+                break;
+            }
+        }
     }
     if (isset($body['onHome'])) {
         $prod['onHome'] = (bool)$body['onHome'];
@@ -1872,12 +2544,26 @@ if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#
     if (isset($body['hidden'])) {
         $prod['hidden'] = (bool)$body['hidden'];
     }
-    if (isset($body['image'])) {
+    if (isset($body['images']) && is_array($body['images'])) {
+        $imgs = sanitizeImageArray($body['images']);
+        if (count($imgs) > 0) {
+            $prod['images'] = $imgs;
+        }
+    } elseif (isset($body['image'])) {
         $img = trim((string)$body['image']);
-        if ($img !== '' && (strpos($img, '/assets/') === 0 || preg_match('#^https?://#i', $img))) {
+        if (isSafeImageUrl($img)) {
             $rest = array_slice($prod['images'] ?? [], 1);
             $prod['images'] = array_merge([$img], $rest);
         }
+    }
+    $nextSizes = sanitizeSizesArray($body['sizes'] ?? null);
+    if ($nextSizes !== null) {
+        $prod['sizes'] = $nextSizes;
+    }
+    $nextBlocks = buildDescriptionBlocks($body['description'] ?? null);
+    if ($nextBlocks !== null) {
+        $prod['descriptionBlocks'] = $nextBlocks;
+        $prod['descriptionHtml'] = '';
     }
 
     $upd = $pdo->prepare(
@@ -1899,10 +2585,10 @@ if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#
 }
 
 if ($method === 'DELETE' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#', $route, $m)) {
-    requireAdmin($cfg);
+    requireAdmin($cfg, $pdo);
     $id = $m[1];
-    $pdo->prepare('DELETE FROM products WHERE id = ? AND is_custom = 1')->execute([$id]);
-    sendJson(200, ['ok' => true]);
+    $pdo->prepare('DELETE FROM products WHERE id = ?')->execute([$id]);
+    sendJson(200, ['ok' => true, 'deletedId' => $id]);
 }
 
 sendJson(404, ['error' => 'API route not found']);

@@ -8,6 +8,7 @@ import {
   getAdminCashfreePayload,
   getAdminPixelPayload,
   getPublicGatewayPayload,
+  parseCookieHeader,
   registerRealtimeHooks,
   verifyAdminToken,
 } from './apiApp.ts';
@@ -52,9 +53,9 @@ registerRealtimeHooks({
       }
     }
   },
-  onProductsUpdated(products) {
+  onProductsUpdated(products, categories) {
     for (const c of clients) {
-      sendWs(c.ws, 'products:updated', products);
+      sendWs(c.ws, 'products:updated', { products, categories });
     }
   },
 });
@@ -65,7 +66,7 @@ async function startServer() {
 
   // WebSocket server mounted on the same HTTP server (port 3000)
   const wss = new WebSocketServer({ server, path: '/ws' });
-  wss.on('connection', (ws) => {
+  wss.on('connection', async (ws, req) => {
     const client: RealtimeSocket = {
       ws,
       isAdmin: false,
@@ -75,6 +76,18 @@ async function startServer() {
     clients.add(client);
 
     sendWs(ws, 'gateway:updated', getPublicGatewayPayload());
+
+    try {
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const cookieTok = String(cookies.kz_admin_sess || '').trim();
+      if (cookieTok && (await verifyAdminToken(cookieTok))) {
+        client.isAdmin = true;
+        sendWs(ws, 'admin:cashfree_updated', getAdminCashfreePayload());
+        sendWs(ws, 'admin:pixel_updated', getAdminPixelPayload());
+      }
+    } catch {
+      // ignore cookie auth error on socket upgrade
+    }
 
     ws.on('message', async (raw) => {
       try {

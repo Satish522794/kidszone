@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import bcrypt from 'bcryptjs';
 import dotenv from 'dotenv';
 import express from 'express';
 
@@ -101,10 +102,23 @@ interface StoredChatMsg {
   createdAt: string;
 }
 
+interface StoredCategory {
+  slug: string;
+  label: string;
+  colorTheme: 'yellow' | 'teal' | 'blush' | 'coral';
+  sortOrder: number;
+  showOnHome: boolean;
+  hidden: boolean;
+}
+
 interface PersistentStore {
   smbupi: StoredSmbUpi;
   cashfree: StoredCashfree;
   pixel: StoredPixel;
+  adminPassHash: string;
+  adminSessionVersion: number;
+  categories: StoredCategory[];
+  deletedProductIds: string[];
   orders: StoredOrder[];
   chats: StoredChatMsg[];
   productOverrides: Record<string, Partial<CatalogProduct>>;
@@ -119,7 +133,7 @@ interface RealtimeHooks {
   ) => void;
   onOrderEvent?: (event: 'order:created' | 'payment:updated' | 'order:status_changed', order: StoredOrder) => void;
   onChatMessage?: (msg: StoredChatMsg) => void;
-  onProductsUpdated?: (products: unknown[]) => void;
+  onProductsUpdated?: (products: unknown[], categories?: StoredCategory[]) => void;
 }
 
 const IS_SERVERLESS = Boolean(
@@ -288,15 +302,23 @@ async function verifyTokenViaIdentityToolkit(
   }
 }
 
+const revokedAdminJtis = new Map<string, number>();
+
 function hashAdminPassword(password: string): string {
-  const salt = crypto.randomBytes(16);
-  const derived = crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256');
-  return `pbkdf2$sha256$100000$${salt.toString('hex')}$${derived.toString('hex')}`;
+  return bcrypt.hashSync(password, 12);
 }
 
 function verifyAdminPasswordHash(password: string, storedHash: string): boolean {
   const trimmed = storedHash.trim();
   if (!password || !trimmed) return false;
+  if (/^\$2[aby]\$\d{2}\$/.test(trimmed)) {
+    const normalized = trimmed.startsWith('$2y$') ? `$2b$${trimmed.slice(4)}` : trimmed;
+    try {
+      return bcrypt.compareSync(password, normalized);
+    } catch {
+      return false;
+    }
+  }
   if (trimmed.startsWith('pbkdf2$sha256$')) {
     const parts = trimmed.split('$');
     if (parts.length !== 5) return false;
@@ -314,23 +336,49 @@ function verifyAdminPasswordHash(password: string, storedHash: string): boolean 
   return false;
 }
 
-function signAdminSessionToken(email: string): string {
+const ADMIN_COOKIE_NAME = 'kz_admin_sess';
+
+interface AdminSessionClaims {
+  email: string;
+  role: 'owner';
+  authMode: 'password' | 'firebase';
+  jti: string;
+  ver: number;
+  csrf: string;
+  exp: number;
+}
+
+function signAdminSessionToken(
+  email: string,
+  authMode: 'password' | 'firebase' = 'password',
+  sessionVersion = 1
+): { token: string; csrf: string; jti: string; exp: number } {
+  const jti = crypto.randomBytes(16).toString('hex');
+  const csrf = crypto.randomBytes(24).toString('base64url');
+  const exp = Math.floor(Date.now() / 1000) + 43200;
   const payload = JSON.stringify({
     email: email.trim().toLowerCase(),
     role: 'owner',
-    exp: Math.floor(Date.now() / 1000) + 43200,
+    authMode,
+    jti,
+    ver: sessionVersion,
+    csrf,
+    exp,
   });
   const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', ENC_KEY).update(payloadB64).digest('base64url');
-  return `kzadm.v1.${payloadB64}.${sig}`;
+  return { token: `kzadm.v2.${payloadB64}.${sig}`, csrf, jti, exp };
 }
 
-function verifyAdminSessionToken(token: string): { ok: true; email: string } | null {
+function verifyAdminSessionToken(
+  token: string,
+  expectedMinVersion = 1
+): AdminSessionClaims | null {
   const parts = token.split('.');
-  if (parts.length !== 4 || parts[0] !== 'kzadm' || parts[1] !== 'v1') {
+  if (parts.length !== 4 || parts[0] !== 'kzadm' || (parts[1] !== 'v1' && parts[1] !== 'v2')) {
     return null;
   }
-  const [, , payloadB64, sigB64] = parts;
+  const [, verTag, payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
   const expectedSig = crypto.createHmac('sha256', ENC_KEY).update(payloadB64).digest('base64url');
   if (!safeEqualString(sigB64, expectedSig)) return null;
@@ -338,31 +386,73 @@ function verifyAdminSessionToken(token: string): { ok: true; email: string } | n
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       email?: string;
       role?: string;
+      authMode?: string;
+      jti?: string;
+      ver?: number;
+      csrf?: string;
       exp?: number;
     };
     const email = String(payload.email || '').trim().toLowerCase();
+    const nowSec = Math.floor(Date.now() / 1000);
     if (
       payload.role !== 'owner' ||
       !email ||
       !isAllowedOwnerEmail(email) ||
       typeof payload.exp !== 'number' ||
-      payload.exp <= Math.floor(Date.now() / 1000)
+      payload.exp <= nowSec
     ) {
       return null;
     }
-    return { ok: true, email };
+    const jti = String(payload.jti || '');
+    const ver = Number(payload.ver || 1);
+    if (verTag === 'v2') {
+      if (!jti || !payload.csrf || ver < expectedMinVersion) {
+        return null;
+      }
+      const revokedExp = revokedAdminJtis.get(jti);
+      if (revokedExp && revokedExp > nowSec) {
+        return null;
+      }
+    }
+    return {
+      email,
+      role: 'owner',
+      authMode: payload.authMode === 'firebase' ? 'firebase' : 'password',
+      jti,
+      ver,
+      csrf: String(payload.csrf || ''),
+      exp: payload.exp,
+    };
   } catch {
     return null;
   }
 }
 
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export async function verifyAdminTokenWithReason(
   token: string
-): Promise<{ ok: true; email: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; email: string; claims?: AdminSessionClaims } | { ok: false; reason: string }> {
   if (!token) return { ok: false, reason: 'missing_token' };
-  if (token.startsWith('kzadm.v1.')) {
-    const sess = verifyAdminSessionToken(token);
-    return sess ? sess : { ok: false, reason: 'invalid_session_token' };
+  if (token.startsWith('kzadm.v1.') || token.startsWith('kzadm.v2.')) {
+    const sess = verifyAdminSessionToken(token, store.adminSessionVersion || 1);
+    return sess ? { ok: true, email: sess.email, claims: sess } : { ok: false, reason: 'invalid_session_token' };
   }
   if (!FIREBASE_PROJECT_ID) return { ok: false, reason: 'missing_project_id' };
 
@@ -497,6 +587,13 @@ interface StoredPixel {
   updatedAt: string;
 }
 
+const DEFAULT_CATEGORIES: StoredCategory[] = [
+  { slug: 'shirt-short', label: 'Shirt & Short', colorTheme: 'yellow', sortOrder: 1, showOnHome: true, hidden: false },
+  { slug: 'boys-sets', label: 'boys-sets', colorTheme: 'teal', sortOrder: 2, showOnHome: true, hidden: false },
+  { slug: 'hoodie-set', label: 'Hoodie Set', colorTheme: 'blush', sortOrder: 3, showOnHome: true, hidden: false },
+  { slug: 'girls-set', label: 'girls-set', colorTheme: 'coral', sortOrder: 4, showOnHome: true, hidden: false },
+];
+
 function loadStore(): PersistentStore {
   const defaultStore: PersistentStore = {
     smbupi: {
@@ -516,6 +613,10 @@ function loadStore(): PersistentStore {
       pixelId: '',
       updatedAt: new Date().toISOString(),
     },
+    adminPassHash: '',
+    adminSessionVersion: 1,
+    categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+    deletedProductIds: [],
     orders: [],
     chats: [],
     productOverrides: {},
@@ -528,6 +629,18 @@ function loadStore(): PersistentStore {
       smbupi: { ...defaultStore.smbupi, ...(parsed.smbupi || {}) },
       cashfree: { ...defaultStore.cashfree, ...(parsed.cashfree || {}) },
       pixel: { ...defaultStore.pixel, ...(parsed.pixel || {}) },
+      adminPassHash: typeof parsed.adminPassHash === 'string' ? parsed.adminPassHash : '',
+      adminSessionVersion:
+        typeof parsed.adminSessionVersion === 'number' && parsed.adminSessionVersion >= 1
+          ? parsed.adminSessionVersion
+          : 1,
+      categories:
+        Array.isArray(parsed.categories) && parsed.categories.length > 0
+          ? parsed.categories
+          : defaultStore.categories,
+      deletedProductIds: Array.isArray(parsed.deletedProductIds)
+        ? parsed.deletedProductIds.map(String)
+        : [],
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
       chats: Array.isArray(parsed.chats) ? parsed.chats : [],
       productOverrides:
@@ -555,16 +668,31 @@ function saveStore(next: PersistentStore) {
 const store: PersistentStore = loadStore();
 let runtimeCashfreeSecret = '';
 
+function getEffectiveCategories(): StoredCategory[] {
+  return [...store.categories].sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+}
+
 function getEffectiveProducts(): CatalogProduct[] {
-  const mergedCustom = store.customProducts.map((p) => ({
-    ...p,
-    ...(store.productOverrides[p.id] || {}),
-    isCustom: true,
-  }));
-  const mergedBase = catalogRaw.map((p) => ({
-    ...p,
-    ...(store.productOverrides[p.id] || {}),
-  }));
+  const deletedSet = new Set(store.deletedProductIds);
+  const catMap = new Map(store.categories.map((c) => [c.slug, c]));
+  const mapProd = (p: CatalogProduct, isCustom: boolean): CatalogProduct => {
+    const merged = {
+      ...p,
+      ...(store.productOverrides[p.id] || {}),
+      ...(isCustom ? { isCustom: true } : {}),
+    };
+    const catObj = catMap.get(merged.category);
+    if (catObj) {
+      merged.categoryLabel = catObj.label;
+    }
+    return merged;
+  };
+  const mergedCustom = store.customProducts
+    .filter((p) => !deletedSet.has(p.id))
+    .map((p) => mapProd(p, true));
+  const mergedBase = catalogRaw
+    .filter((p) => !deletedSet.has(p.id))
+    .map((p) => mapProd(p, false));
   return [...mergedCustom, ...mergedBase];
 }
 
@@ -1355,46 +1483,148 @@ export function ensurePendingSyncLoop() {
 export function createApiApp(): express.Express {
   const app = express();
 
-  // Normalize Netlify Function invocation paths (/.netlify/functions/api/... -> /api/...)
-  app.use((req, _res, next) => {
-    if (req.url.startsWith('/.netlify/functions/api')) {
-      const rest = req.url.slice('/.netlify/functions/api'.length) || '/';
-      req.url = rest.startsWith('/api') ? rest : `/api${rest.startsWith('/') ? rest : `/${rest}`}`;
-    }
-    next();
-  });
+  app.set('trust proxy', 1);
 
-  // Capture raw body for Cashfree webhook HMAC verification
+  const UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'assets', 'uploads');
   app.use(
-    express.json({
-      limit: '1mb',
-      verify: (req, _res, buf) => {
-        (req as http.IncomingMessage & { rawBody?: string }).rawBody = buf.toString('utf8');
+    '/assets/uploads',
+    express.static(UPLOADS_DIR, {
+      maxAge: '365d',
+      immutable: true,
+      setHeaders(res) {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
       },
     })
   );
 
+  const defaultJsonParser = express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      (req as http.IncomingMessage & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  });
+  const uploadJsonParser = express.json({ limit: '8mb' });
+
+  // Capture raw body for Cashfree webhook HMAC verification (and allow 8mb base64 upload route)
+  app.use((req, res, next) => {
+    if (req.path === '/api/admin/uploads') {
+      uploadJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
+
+  function isHttpsRequest(req: express.Request): boolean {
+    const xfProto = String(req.get('x-forwarded-proto') || '').toLowerCase();
+    return Boolean(req.secure || xfProto.includes('https'));
+  }
+
+  function issueAdminCookie(req: express.Request, res: express.Response, token: string) {
+    const secure = isHttpsRequest(req);
+    const attrs = [
+      `${ADMIN_COOKIE_NAME}=${encodeURIComponent(token)}`,
+      'Path=/api',
+      'Max-Age=43200',
+      'HttpOnly',
+      ...(secure ? ['SameSite=None', 'Secure', 'Partitioned'] : ['SameSite=Lax']),
+    ];
+    res.setHeader('Set-Cookie', attrs.join('; '));
+  }
+
+  function clearAdminCookie(req: express.Request, res: express.Response) {
+    const secure = isHttpsRequest(req);
+    const attrs = [
+      `${ADMIN_COOKIE_NAME}=`,
+      'Path=/api',
+      'Max-Age=0',
+      'HttpOnly',
+      ...(secure ? ['SameSite=None', 'Secure', 'Partitioned'] : ['SameSite=Lax']),
+    ];
+    res.setHeader('Set-Cookie', attrs.join('; '));
+  }
+
+  function verifySameOriginHeader(req: express.Request): boolean {
+    const hostHdr = String(req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (!hostHdr) return true;
+    const origin = String(req.get('origin') || '').trim();
+    if (origin) {
+      try {
+        return new URL(origin).host.toLowerCase() === hostHdr;
+      } catch {
+        return false;
+      }
+    }
+    const referer = String(req.get('referer') || '').trim();
+    if (referer) {
+      try {
+        return new URL(referer).host.toLowerCase() === hostHdr;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function getActiveAdminPassHash(): string {
+    return String(process.env.ADMIN_PASS_HASH || '').trim() || String(store.adminPassHash || '').trim();
+  }
+
+  const loginAttemptMap = new Map<string, number[]>();
+
+  function isLoginRateLimited(req: express.Request): boolean {
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    const list = (loginAttemptMap.get(ip) || []).filter((t) => now - t < 5 * 60 * 1000);
+    loginAttemptMap.set(ip, list);
+    return list.length >= 10;
+  }
+
+  function recordLoginFailure(req: express.Request) {
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    const list = (loginAttemptMap.get(ip) || []).filter((t) => now - t < 5 * 60 * 1000);
+    list.push(now);
+    loginAttemptMap.set(ip, list);
+  }
+
+  function clearLoginFailures(req: express.Request) {
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    loginAttemptMap.delete(ip);
+  }
+
   // Public Payment Config
   app.get('/api/payments/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json(getPublicGatewayPayload());
   });
 
-  // Public Live Product Catalog (supports ?view=summary for fast ~25KB gzipped storefront payload)
+  // Public Dynamic Categories
+  app.get('/api/categories', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const visible = getEffectiveCategories().filter((c) => !c.hidden);
+    res.json({ categories: visible });
+  });
+
+  // Public Live Product Catalog (revalidates immediately via ETag so storefront reflects live edits across devices)
   app.get('/api/products', (req, res) => {
     const isSummary = req.query.view === 'summary';
+    const visibleCats = getEffectiveCategories().filter((c) => !c.hidden);
     if (isSummary) {
       if (!cachedSummaryCatalog) {
         const visible = getEffectiveProducts().filter((p) => !p.hidden).map(toSummaryProduct);
-        cachedSummaryCatalog = buildCachedJson({ products: visible });
+        cachedSummaryCatalog = buildCachedJson({ products: visible, categories: visibleCats });
       }
-      sendCachedJson(req, res, cachedSummaryCatalog, 'public, max-age=30, stale-while-revalidate=120');
+      sendCachedJson(req, res, cachedSummaryCatalog, 'public, no-cache, must-revalidate');
       return;
     }
     if (!cachedFullCatalog) {
       const visible = getEffectiveProducts().filter((p) => !p.hidden);
-      cachedFullCatalog = buildCachedJson({ products: visible });
+      cachedFullCatalog = buildCachedJson({ products: visible, categories: visibleCats });
     }
-    sendCachedJson(req, res, cachedFullCatalog, 'public, max-age=30, stale-while-revalidate=120');
+    sendCachedJson(req, res, cachedFullCatalog, 'public, no-cache, must-revalidate');
   });
 
   // Public Single Product Detail (full images, variants, reviews, description)
@@ -1406,29 +1636,74 @@ export function createApiApp(): express.Express {
       return;
     }
     const payload = buildCachedJson({ product: prod });
-    sendCachedJson(req, res, payload, 'public, max-age=60, stale-while-revalidate=300');
+    sendCachedJson(req, res, payload, 'public, no-cache, must-revalidate');
   });
+
+  async function resolveAdminSessionFromRequest(req: express.Request): Promise<{
+    ok: boolean;
+    reason: string;
+    email?: string;
+    claims?: AdminSessionClaims;
+    viaCookie: boolean;
+  }> {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieTok = String(cookies[ADMIN_COOKIE_NAME] || '').trim();
+    const authHeader = req.get('authorization') || '';
+    const altHeader = (req.get('x-admin-token') || '').trim();
+    const headerTok = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : altHeader;
+
+    if (cookieTok) {
+      const v = await verifyAdminTokenWithReason(cookieTok);
+      if (v.ok) {
+        return { ok: true, reason: 'ok', email: v.email, claims: v.claims, viaCookie: true };
+      }
+      if (!headerTok) {
+        return { ok: false, reason: v.reason, viaCookie: true };
+      }
+    }
+
+    if (headerTok) {
+      const v = await verifyAdminTokenWithReason(headerTok);
+      if (v.ok) {
+        return { ok: true, reason: 'ok', email: v.email, claims: v.claims, viaCookie: false };
+      }
+      return { ok: false, reason: v.reason, viaCookie: false };
+    }
+
+    return { ok: false, reason: 'missing_token', viaCookie: false };
+  }
 
   async function requireAdmin(
     req: express.Request,
     res: express.Response,
     next: express.NextFunction
   ) {
-    const authHeader = req.get('authorization') || '';
-    const altHeader = (req.get('x-admin-token') || '').trim();
-    const token = authHeader.toLowerCase().startsWith('bearer ')
-      ? authHeader.slice(7).trim()
-      : altHeader;
-    if (!token) {
-      res.status(401).json({ error: 'Unauthorized: missing token' });
+    const sess = await resolveAdminSessionFromRequest(req);
+    if (!sess.ok || !sess.email) {
+      res.status(401).json({ error: `Unauthorized: owner sign-in required (${sess.reason})` });
       return;
     }
-    const verified = await verifyAdminTokenWithReason(token);
-    if (!verified.ok) {
-      res.status(401).json({ error: `Unauthorized: owner sign-in required (${verified.reason})` });
-      return;
+
+    const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    if (isMutating && sess.viaCookie) {
+      if (!verifySameOriginHeader(req)) {
+        res.status(403).json({ error: 'Forbidden: cross-origin admin request blocked.' });
+        return;
+      }
+      const csrfHdr = String(req.get('x-csrf-token') || '').trim();
+      const expectedCsrf = sess.claims?.csrf || '';
+      if (!expectedCsrf || !csrfHdr || !safeEqualString(csrfHdr, expectedCsrf)) {
+        res.status(403).json({ error: 'Forbidden: invalid or missing CSRF token.' });
+        return;
+      }
     }
-    (req as express.Request & { adminEmail?: string }).adminEmail = verified.email;
+
+    (req as express.Request & { adminEmail?: string; adminClaims?: AdminSessionClaims }).adminEmail =
+      sess.email;
+    (req as express.Request & { adminEmail?: string; adminClaims?: AdminSessionClaims }).adminClaims =
+      sess.claims;
     next();
   }
 
@@ -1437,7 +1712,8 @@ export function createApiApp(): express.Express {
     cachedSummaryCatalog = null;
     cachedFullCatalog = null;
     const visible = getEffectiveProducts().filter((p) => !p.hidden).map(toSummaryProduct);
-    realtimeHooks.onProductsUpdated?.(visible);
+    const visibleCats = getEffectiveCategories().filter((c) => !c.hidden);
+    realtimeHooks.onProductsUpdated?.(visible, visibleCats);
   }
 
   // Authoritative Hosted Checkout (prioritizes Cashfree; supports SMB UPI if explicitly chosen)
@@ -2049,13 +2325,20 @@ export function createApiApp(): express.Express {
     res.json({ message: msg });
   });
 
-  // Owner-Only Admin APIs (authenticated via Firebase Google ID Token or Owner Password Session)
-  app.get('/api/admin/status', (_req, res) => {
-    const envHash = String(process.env.ADMIN_PASS_HASH || '').trim();
+  // Owner-Only Admin APIs (HttpOnly cookie + CSRF + Argon2id/bcrypt + Firebase Google ID Token)
+  app.get('/api/admin/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const activeHash = getActiveAdminPassHash();
+    const sess = await resolveAdminSessionFromRequest(req);
     res.json({
       configured: true,
       ownerOnly: true,
-      passwordLoginEnabled: Boolean(envHash),
+      passwordLoginEnabled: Boolean(activeHash),
+      bootstrapAllowed: !activeHash,
+      authenticated: sess.ok,
+      adminEmail: sess.ok ? sess.email : null,
+      authMode: sess.ok ? sess.claims?.authMode || 'firebase' : null,
+      csrfToken: sess.ok ? sess.claims?.csrf || null : null,
       backend: 'node',
       dbConnected: true,
       ownerEmail: OWNER_ADMIN_EMAIL,
@@ -2063,26 +2346,153 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/admin/login', (req, res) => {
-    const envHash = String(process.env.ADMIN_PASS_HASH || '').trim();
-    if (!envHash) {
+    if (!verifySameOriginHeader(req)) {
+      res.status(403).json({ error: 'Forbidden: cross-origin login blocked.' });
+      return;
+    }
+    if (isLoginRateLimited(req)) {
+      res.status(429).json({ error: 'Too many failed sign-in attempts. Please wait 5 minutes.' });
+      return;
+    }
+    const activeHash = getActiveAdminPassHash();
+    if (!activeHash) {
       res.status(503).json({
-        error: 'Password login is disabled on this preview server; use Sign in with Google.',
+        error: 'Owner password is not set yet. Claim your password below or sign in with Google.',
       });
       return;
     }
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
-    if (!email || !isAllowedOwnerEmail(email) || !verifyAdminPasswordHash(password, envHash)) {
+    if (!email || !isAllowedOwnerEmail(email) || !verifyAdminPasswordHash(password, activeHash)) {
+      recordLoginFailure(req);
       res.status(401).json({ error: 'Invalid owner email or admin password.' });
       return;
     }
-    const token = signAdminSessionToken(email);
+    clearLoginFailures(req);
+    const issued = signAdminSessionToken(email, 'password', store.adminSessionVersion || 1);
+    issueAdminCookie(req, res, issued.token);
     res.json({
       ok: true,
-      token,
       email,
       authMode: 'password',
+      csrfToken: issued.csrf,
       expiresIn: 43200,
+    });
+  });
+
+  app.post('/api/admin/session', async (req, res) => {
+    if (!verifySameOriginHeader(req)) {
+      res.status(403).json({ error: 'Forbidden: cross-origin request blocked.' });
+      return;
+    }
+    const authHeader = req.get('authorization') || '';
+    const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'Missing Google ID token.' });
+      return;
+    }
+    const verified = await verifyAdminTokenWithReason(token);
+    if (!verified.ok) {
+      res.status(401).json({ error: `Unauthorized: owner sign-in required (${verified.reason})` });
+      return;
+    }
+    const issued = signAdminSessionToken(verified.email, 'firebase', store.adminSessionVersion || 1);
+    issueAdminCookie(req, res, issued.token);
+    res.json({
+      ok: true,
+      email: verified.email,
+      authMode: 'firebase',
+      csrfToken: issued.csrf,
+      expiresIn: 43200,
+    });
+  });
+
+  app.post('/api/admin/bootstrap-password', (req, res) => {
+    if (!verifySameOriginHeader(req)) {
+      res.status(403).json({ error: 'Forbidden: cross-origin request blocked.' });
+      return;
+    }
+    if (getActiveAdminPassHash()) {
+      res.status(403).json({ error: 'Admin password is already configured.' });
+      return;
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!email || !isAllowedOwnerEmail(email)) {
+      res.status(403).json({ error: `Only owner email (${DEFAULT_OWNER_EMAIL}) can claim /admin.` });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+    store.adminPassHash = hashAdminPassword(password);
+    store.adminSessionVersion = (store.adminSessionVersion || 1) + 1;
+    saveStore(store);
+    const issued = signAdminSessionToken(email, 'password', store.adminSessionVersion);
+    issueAdminCookie(req, res, issued.token);
+    res.json({
+      ok: true,
+      email,
+      authMode: 'password',
+      csrfToken: issued.csrf,
+      expiresIn: 43200,
+    });
+  });
+
+  app.post('/api/admin/logout', async (req, res) => {
+    if (!verifySameOriginHeader(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const sess = await resolveAdminSessionFromRequest(req);
+    if (sess.ok && sess.viaCookie && sess.claims?.csrf) {
+      const csrfHdr = String(req.get('x-csrf-token') || '').trim();
+      if (!csrfHdr || !safeEqualString(csrfHdr, sess.claims.csrf)) {
+        res.status(403).json({ error: 'Forbidden: invalid CSRF token.' });
+        return;
+      }
+      if (sess.claims.jti) {
+        revokedAdminJtis.set(sess.claims.jti, sess.claims.exp);
+      }
+    }
+    clearAdminCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/logout-all', requireAdmin, (req, res) => {
+    store.adminSessionVersion = (store.adminSessionVersion || 1) + 1;
+    saveStore(store);
+    clearAdminCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/security/password', requireAdmin, (req, res) => {
+    const email =
+      (req as express.Request & { adminEmail?: string }).adminEmail || OWNER_ADMIN_EMAIL;
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+      return;
+    }
+    const existingHash = getActiveAdminPassHash();
+    const claims = (req as express.Request & { adminClaims?: AdminSessionClaims }).adminClaims;
+    if (existingHash && claims?.authMode === 'password') {
+      if (!currentPassword || !verifyAdminPasswordHash(currentPassword, existingHash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+    }
+    store.adminPassHash = hashAdminPassword(newPassword);
+    store.adminSessionVersion = (store.adminSessionVersion || 1) + 1;
+    saveStore(store);
+    const issued = signAdminSessionToken(email, 'password', store.adminSessionVersion);
+    issueAdminCookie(req, res, issued.token);
+    res.json({
+      ok: true,
+      message: 'Admin password updated (hashed with bcrypt) and active session rotated.',
+      csrfToken: issued.csrf,
     });
   });
 
@@ -2258,37 +2668,253 @@ export function createApiApp(): express.Express {
     res.json({ message: msg });
   });
 
-  const CATEGORY_LABELS: Record<string, string> = {
-    'shirt-short': 'Shirt & Short',
-    'boys-sets': 'boys-sets',
-    'hoodie-set': 'Hoodie Set',
-    'girls-set': 'girls-set',
-  };
+  const VALID_CATEGORY_THEMES = new Set(['yellow', 'teal', 'blush', 'coral']);
 
   function isSafeImageUrl(url: string): boolean {
     const u = url.trim();
+    if (!u || u.length > 600 || u.includes('..')) return false;
     return u.startsWith('/assets/') || /^https?:\/\//i.test(u);
   }
 
+  function sanitizeImageArray(rawImages: unknown, fallbackSingle?: unknown): string[] {
+    const list: string[] = [];
+    if (Array.isArray(rawImages)) {
+      for (const item of rawImages) {
+        if (typeof item === 'string' && isSafeImageUrl(item)) {
+          const clean = item.trim();
+          if (!list.includes(clean)) list.push(clean);
+        }
+        if (list.length >= 10) break;
+      }
+    }
+    if (list.length === 0 && typeof fallbackSingle === 'string' && isSafeImageUrl(fallbackSingle)) {
+      list.push(fallbackSingle.trim());
+    }
+    return list;
+  }
+
+  function sanitizeSizesArray(rawSizes: unknown): string[] | undefined {
+    if (!Array.isArray(rawSizes)) return undefined;
+    const cleaned = rawSizes
+      .map((s) => String(s || '').trim().slice(0, 32))
+      .filter(Boolean)
+      .slice(0, 20);
+    return cleaned.length > 0 ? cleaned : undefined;
+  }
+
+  function buildDescriptionBlocks(rawDesc: unknown) {
+    if (typeof rawDesc !== 'string') return undefined;
+    const paras = rawDesc
+      .split(/\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    if (paras.length === 0) return undefined;
+    return paras.map((text) => ({ type: 'p' as const, text: text.slice(0, 800) }));
+  }
+
+  function sanitizeCategorySlug(raw: unknown): string {
+    return String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60);
+  }
+
+  // Category Management APIs
+  app.get('/api/admin/categories', requireAdmin, (_req, res) => {
+    res.json({ categories: getEffectiveCategories() });
+  });
+
+  app.post('/api/admin/categories', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const label = typeof body.label === 'string' ? body.label.trim().slice(0, 64) : '';
+    const slug = sanitizeCategorySlug(body.slug || label);
+    const colorTheme = VALID_CATEGORY_THEMES.has(body.colorTheme)
+      ? (body.colorTheme as StoredCategory['colorTheme'])
+      : 'yellow';
+    const sortOrder = Number.isFinite(Number(body.sortOrder))
+      ? Math.round(Number(body.sortOrder))
+      : store.categories.length + 1;
+    const showOnHome = typeof body.showOnHome === 'boolean' ? body.showOnHome : true;
+
+    if (label.length < 2 || slug.length < 2) {
+      res.status(400).json({ error: 'Category label (min 2 chars) and valid slug required.' });
+      return;
+    }
+    if (store.categories.some((c) => c.slug === slug)) {
+      res.status(409).json({ error: `Category "${slug}" already exists.` });
+      return;
+    }
+    const created: StoredCategory = {
+      slug,
+      label,
+      colorTheme,
+      sortOrder,
+      showOnHome,
+      hidden: false,
+    };
+    store.categories.push(created);
+    saveStore(store);
+    broadcastProductsUpdate();
+    res.json({ category: created, categories: getEffectiveCategories() });
+  });
+
+  app.patch('/api/admin/categories/:slug', requireAdmin, (req, res) => {
+    const slug = sanitizeCategorySlug(req.params.slug);
+    const cat = store.categories.find((c) => c.slug === slug);
+    if (!cat) {
+      res.status(404).json({ error: 'Category not found' });
+      return;
+    }
+    const body = req.body || {};
+    if (typeof body.label === 'string' && body.label.trim().length >= 2) {
+      cat.label = body.label.trim().slice(0, 64);
+    }
+    if (VALID_CATEGORY_THEMES.has(body.colorTheme)) {
+      cat.colorTheme = body.colorTheme;
+    }
+    if (typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)) {
+      cat.sortOrder = Math.round(body.sortOrder);
+    }
+    if (typeof body.showOnHome === 'boolean') {
+      cat.showOnHome = body.showOnHome;
+    }
+    if (typeof body.hidden === 'boolean') {
+      cat.hidden = body.hidden;
+    }
+    saveStore(store);
+    broadcastProductsUpdate();
+    res.json({ category: cat, categories: getEffectiveCategories() });
+  });
+
+  app.delete('/api/admin/categories/:slug', requireAdmin, (req, res) => {
+    const slug = sanitizeCategorySlug(req.params.slug);
+    if (store.categories.length <= 1) {
+      res.status(400).json({ error: 'At least one category must remain active.' });
+      return;
+    }
+    const idx = store.categories.findIndex((c) => c.slug === slug);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Category not found' });
+      return;
+    }
+    const reassignRaw = sanitizeCategorySlug(req.query.reassignTo || req.body?.reassignTo);
+    const fallbackCat =
+      store.categories.find((c) => c.slug === reassignRaw && c.slug !== slug) ||
+      store.categories.find((c) => c.slug !== slug)!;
+
+    store.categories.splice(idx, 1);
+    for (const p of store.customProducts) {
+      if (p.category === slug) {
+        p.category = fallbackCat.slug;
+        p.categoryLabel = fallbackCat.label;
+      }
+    }
+    for (const p of catalogRaw) {
+      const ov = store.productOverrides[p.id];
+      const curCat = ov?.category || p.category;
+      if (curCat === slug) {
+        store.productOverrides[p.id] = {
+          ...(ov || {}),
+          category: fallbackCat.slug,
+          categoryLabel: fallbackCat.label,
+        };
+      }
+    }
+    saveStore(store);
+    broadcastProductsUpdate();
+    res.json({ ok: true, categories: getEffectiveCategories() });
+  });
+
+  // Server-Validated Product Image Upload (JPEG / PNG / WebP magic bytes check, max 5MB)
+  app.post('/api/admin/uploads', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const rawData = typeof body.dataUrl === 'string'
+      ? body.dataUrl
+      : typeof body.dataBase64 === 'string'
+        ? body.dataBase64
+        : '';
+    if (!rawData) {
+      res.status(400).json({ error: 'Missing image payload.' });
+      return;
+    }
+
+    const b64 = rawData.replace(/^data:image\/(?:jpeg|jpg|png|webp);base64,/i, '').trim();
+    if (!b64 || b64.length > 7_500_000) {
+      res.status(400).json({ error: 'Image must be <= 5 MB in JPEG, PNG, or WebP format.' });
+      return;
+    }
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length < 12 || buf.length > 5 * 1024 * 1024) {
+      res.status(400).json({ error: 'Invalid or oversized image file (max 5 MB).' });
+      return;
+    }
+
+    let ext = '';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      ext = 'jpg';
+    } else if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      ext = 'png';
+    } else if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+      ext = 'webp';
+    }
+
+    if (!ext) {
+      res.status(400).json({ error: 'Only real JPEG, PNG, and WebP images are allowed.' });
+      return;
+    }
+
+    const fileName = `prod_${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    const outPath = path.resolve(UPLOADS_DIR, fileName);
+    if (!outPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload path.' });
+      return;
+    }
+    fs.writeFileSync(outPath, buf);
+
+    const distAssetsDir = path.resolve(process.cwd(), 'dist', 'assets');
+    if (fs.existsSync(distAssetsDir)) {
+      const distUploadsDir = path.resolve(distAssetsDir, 'uploads');
+      fs.mkdirSync(distUploadsDir, { recursive: true });
+      fs.writeFileSync(path.resolve(distUploadsDir, fileName), buf);
+    }
+
+    res.json({ ok: true, url: `/assets/uploads/${fileName}`, sizeBytes: buf.length });
+  });
+
   app.get('/api/admin/products', requireAdmin, (_req, res) => {
-    res.json({ products: getEffectiveProducts() });
+    res.json({ products: getEffectiveProducts(), categories: getEffectiveCategories() });
   });
 
   app.post('/api/admin/products', requireAdmin, (req, res) => {
     const body = req.body || {};
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
-    const category =
-      typeof body.category === 'string' && CATEGORY_LABELS[body.category]
-        ? body.category
-        : 'shirt-short';
+    const requestedCat = sanitizeCategorySlug(body.category);
+    const catObj =
+      store.categories.find((c) => c.slug === requestedCat) || store.categories[0] || DEFAULT_CATEGORIES[0];
     const price = Math.round(Number(body.price || 0));
     const mrp = Math.max(price, Math.round(Number(body.mrp || price)));
-    const image = typeof body.image === 'string' ? body.image.trim() : '';
+    const images = sanitizeImageArray(body.images, body.image);
     const onHome = typeof body.onHome === 'boolean' ? body.onHome : true;
+    const hidden = typeof body.hidden === 'boolean' ? body.hidden : false;
+    const customSizes = sanitizeSizesArray(body.sizes);
+    const customBlocks = buildDescriptionBlocks(body.description);
 
-    if (title.length < 3 || price < 1 || !isSafeImageUrl(image)) {
+    if (title.length < 3 || price < 1 || images.length === 0) {
       res.status(400).json({
-        error: 'Valid title (min 3 chars), price (>= 1), and image URL (/assets/... or https://...) required.',
+        error: 'Valid title (min 3 chars), price (>= 1), and at least 1 valid image required.',
       });
       return;
     }
@@ -2296,11 +2922,11 @@ export function createApiApp(): express.Express {
     const newProduct: CatalogProduct = {
       id: `custom_${crypto.randomBytes(6).toString('hex')}`,
       title,
-      category,
-      categoryLabel: CATEGORY_LABELS[category],
+      category: catObj.slug,
+      categoryLabel: catObj.label,
       price,
       mrp,
-      images: [image],
+      images,
       rating: 4.9,
       reviewCount: 18,
       bars: [88, 9, 2, 1, 0],
@@ -2314,7 +2940,7 @@ export function createApiApp(): express.Express {
           body: 'Soft fabric and vibrant finish. Kids loved wearing it right away.',
         },
       ],
-      sizes: [
+      sizes: customSizes || [
         '1-2 Years',
         '2-3 Years',
         '3-4 Years',
@@ -2325,7 +2951,7 @@ export function createApiApp(): express.Express {
       ],
       colors: [],
       variants: [],
-      descriptionBlocks: [
+      descriptionBlocks: customBlocks || [
         {
           type: 'p',
           text: 'Soft, breathable cotton-rich kids outfit crafted for all-day comfort and playful style.',
@@ -2334,7 +2960,7 @@ export function createApiApp(): express.Express {
       onHome,
       homeOrder: 0,
       catOrder: 0,
-      hidden: false,
+      hidden,
       isCustom: true,
     };
 
@@ -2365,9 +2991,13 @@ export function createApiApp(): express.Express {
     if (typeof body.mrp === 'number' && Number.isFinite(body.mrp) && body.mrp >= 1) {
       patch.mrp = Math.max(patch.price ?? target.price, Math.round(body.mrp));
     }
-    if (typeof body.category === 'string' && CATEGORY_LABELS[body.category]) {
-      patch.category = body.category;
-      patch.categoryLabel = CATEGORY_LABELS[body.category];
+    if (typeof body.category === 'string') {
+      const catSlug = sanitizeCategorySlug(body.category);
+      const catObj = store.categories.find((c) => c.slug === catSlug);
+      if (catObj) {
+        patch.category = catObj.slug;
+        patch.categoryLabel = catObj.label;
+      }
     }
     if (typeof body.onHome === 'boolean') {
       patch.onHome = body.onHome;
@@ -2375,9 +3005,21 @@ export function createApiApp(): express.Express {
     if (typeof body.hidden === 'boolean') {
       patch.hidden = body.hidden;
     }
-    if (typeof body.image === 'string' && body.image.trim() && isSafeImageUrl(body.image)) {
+    if (Array.isArray(body.images)) {
+      const imgs = sanitizeImageArray(body.images);
+      if (imgs.length > 0) patch.images = imgs;
+    } else if (typeof body.image === 'string' && body.image.trim() && isSafeImageUrl(body.image)) {
       const rest = (target.images || []).slice(1);
       patch.images = [body.image.trim(), ...rest];
+    }
+    const nextSizes = sanitizeSizesArray(body.sizes);
+    if (nextSizes) {
+      patch.sizes = nextSizes;
+    }
+    const nextBlocks = buildDescriptionBlocks(body.description);
+    if (nextBlocks) {
+      patch.descriptionBlocks = nextBlocks;
+      patch.descriptionHtml = '';
     }
 
     store.productOverrides[id] = patch;
@@ -2393,13 +3035,14 @@ export function createApiApp(): express.Express {
     const customIdx = store.customProducts.findIndex((p) => p.id === id);
     if (customIdx !== -1) {
       store.customProducts.splice(customIdx, 1);
-      delete store.productOverrides[id];
-    } else {
-      delete store.productOverrides[id];
+    }
+    delete store.productOverrides[id];
+    if (!store.deletedProductIds.includes(id)) {
+      store.deletedProductIds.push(id);
     }
     saveStore(store);
     broadcastProductsUpdate();
-    res.json({ ok: true });
+    res.json({ ok: true, deletedId: id });
   });
 
   const HOSTINGER_EXPORT_DIR = path.resolve(process.cwd(), 'hostinger-export');
@@ -2626,12 +3269,8 @@ export function createApiApp(): express.Express {
       }
     }
 
-    const authHeader = req.get('authorization') || '';
-    const altHeader = (req.get('x-admin-token') || '').trim();
-    const token = authHeader.toLowerCase().startsWith('bearer ')
-      ? authHeader.slice(7).trim()
-      : altHeader;
-    const isAdmin = token ? Boolean(await verifyAdminToken(token)) : false;
+    const sess = await resolveAdminSessionFromRequest(req);
+    const isAdmin = sess.ok;
 
     const body = req.body || {};
     const dbHost = typeof body.dbHost === 'string' && body.dbHost.trim() ? body.dbHost.trim() : 'localhost';

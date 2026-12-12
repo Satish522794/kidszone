@@ -15,6 +15,7 @@ export interface HostingerExportStatus {
 
 interface HostingerExportPanelProps {
   adminToken?: string | null;
+  adminCsrfToken?: string | null;
   defaultCashfreeAppId?: string;
   defaultCashfreeEnv?: 'production' | 'sandbox';
   defaultHasSecret?: boolean;
@@ -34,6 +35,7 @@ function triggerNativeDownload(url: string, filename: string) {
 
 export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
   adminToken,
+  adminCsrfToken,
   defaultCashfreeAppId = '',
   defaultCashfreeEnv = 'production',
   defaultHasSecret = false,
@@ -137,12 +139,16 @@ export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
     setExportError(null);
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (adminCsrfToken) {
+        headers['X-CSRF-Token'] = adminCsrfToken;
+      }
       if (adminToken) {
         headers.Authorization = `Bearer ${adminToken}`;
         headers['X-Admin-Token'] = adminToken;
       }
       const resp = await fetch('/api/admin/export/custom-zip?mode=ticket', {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           mode: 'ticket',
@@ -453,9 +459,9 @@ export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
             <input
               id="hxAdminPass"
               type="password"
-              minLength={6}
+              minLength={8}
               className="form-control"
-              placeholder="Min 6 chars — opens /admin directly on Hostinger"
+              placeholder="Min 8 chars — hashed securely (Argon2id/bcrypt)"
               value={hxAdminPass}
               onChange={(e) => setHxAdminPass(e.target.value)}
             />

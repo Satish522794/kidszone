@@ -1,5 +1,5 @@
 import React, { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { COLLECTIONS, formatINR, toThumbUrl } from '../data/catalog';
+import { COLLECTIONS, KIDS_SIZES, formatINR, toThumbUrl } from '../data/catalog';
 import { useStore } from '../context/StoreContext';
 import {
   FirestoreAdminOrderSummary,
@@ -19,23 +19,18 @@ import { HostingerExportPanel } from '../components/HostingerExportPanel';
 import {
   AdminCashfreeSettings,
   AdminPixelSettings,
+  CategoryTheme,
+  CollectionInfo,
   Order,
   Product,
   SupportChatMessage,
 } from '../types';
 
-function makeAdminHeaders(token: string, extra?: Record<string, string>): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token}`,
-    'X-Admin-Token': token,
-    ...(extra || {}),
-  };
-}
-
-type AdminTab = 'cashfree' | 'orders' | 'products' | 'chat' | 'hostinger';
+type AdminTab = 'products' | 'categories' | 'orders' | 'cashfree' | 'chat' | 'security' | 'hostinger';
 
 const ORDER_STATUS_OPTIONS = [
   'Awaiting Cashfree Payment',
+  'Awaiting UPI Payment',
   'Confirmed · Preparing Shipment (Est. 3-5 days)',
   'Packed · Ready for Pickup',
   'Shipped · In Transit',
@@ -43,6 +38,57 @@ const ORDER_STATUS_OPTIONS = [
   'Delivered',
   'Cancelled',
 ];
+
+const CATEGORY_THEMES: Array<{ value: CategoryTheme; label: string; swatch: string }> = [
+  { value: 'yellow', label: 'Warm Yellow', swatch: '#ffe378' },
+  { value: 'teal', label: 'Mint Teal', swatch: '#02c7b1' },
+  { value: 'blush', label: 'Soft Blush', swatch: '#ffe6ec' },
+  { value: 'coral', label: 'Coral Pink', swatch: '#ff6f61' },
+];
+
+const DEFAULT_SIZES_TEXT = KIDS_SIZES.slice(2, 9).join(', ');
+const LEGACY_FIRESTORE_CATS = new Set(['shirt-short', 'boys-sets', 'hoodie-set', 'girls-set']);
+
+function parseSizesText(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 20);
+}
+
+function productDescriptionToText(prod: Product): string {
+  if (Array.isArray(prod.descriptionBlocks) && prod.descriptionBlocks.length > 0) {
+    return prod.descriptionBlocks
+      .map((b) => (b.type === 'ul' ? (b.items || []).join('\n') : b.text || ''))
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  if (prod.descriptionHtml) {
+    return prod.descriptionHtml
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|li|div|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+  return '';
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Could not read selected image file.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+    reader.readAsDataURL(file);
+  });
+}
 
 class AdminErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; errorMessage: string }> {
   constructor(props: { children: ReactNode }) {
@@ -66,7 +112,7 @@ class AdminErrorBoundary extends Component<{ children: ReactNode }, { hasError: 
             <div className="acc-card">
               <h1 style={{ fontSize: 20, fontWeight: 800, marginBottom: 8 }}>Admin Session Error</h1>
               <p className="muted" style={{ fontSize: 13.5, marginBottom: 16 }}>
-                Unable to complete an admin database operation. Please verify you are signed in with the owner Google account ({OWNER_ADMIN_EMAIL}) and try again.
+                Unable to render the admin workspace cleanly. Please sign in again with the store owner account ({OWNER_ADMIN_EMAIL}).
               </p>
               <button
                 type="button"
@@ -135,40 +181,143 @@ export const AdminPage: React.FC = () => {
   );
 };
 
+interface ProductEditDraft {
+  id: string;
+  title: string;
+  category: string;
+  price: string;
+  mrp: string;
+  sizesText: string;
+  description: string;
+  images: string[];
+  onHome: boolean;
+  hidden: boolean;
+  loadingDetail?: boolean;
+}
+
 const AdminPageInner: React.FC = () => {
   const {
+    adminAuthenticated,
+    adminStatusLoaded,
+    adminStatusInfo,
+    adminCsrfToken,
     adminToken,
     adminEmail,
     adminAuthMode,
     gatewayConfig,
     setAdminSession,
+    refreshAdminStatus,
     lastAdminEventTick,
     products: liveStoreProducts,
+    categories: liveStoreCategories,
+    getProductDetail,
     showToast,
     navigate,
   } = useStore();
 
+  const csrfRef = useRef<string | null>(adminCsrfToken);
+  const tokenRef = useRef<string | null>(adminToken);
+  const authModeRef = useRef<'firebase' | 'password' | null>(adminAuthMode);
+
+  useEffect(() => {
+    csrfRef.current = adminCsrfToken;
+  }, [adminCsrfToken]);
+
+  useEffect(() => {
+    tokenRef.current = adminToken;
+  }, [adminToken]);
+
+  useEffect(() => {
+    authModeRef.current = adminAuthMode;
+  }, [adminAuthMode]);
+
+  const adminFetch = useCallback(
+    async (
+      url: string,
+      options: RequestInit = {},
+      overrideCsrf?: string | null,
+      overrideToken?: string | null
+    ): Promise<Response> => {
+      const headers = new Headers(options.headers || {});
+      const method = (options.method || 'GET').toUpperCase();
+      const activeCsrf = overrideCsrf !== undefined ? overrideCsrf : csrfRef.current;
+      const activeTok = overrideToken !== undefined ? overrideToken : tokenRef.current;
+
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && activeCsrf) {
+        headers.set('X-CSRF-Token', activeCsrf);
+      }
+      if (activeTok && authModeRef.current === 'firebase') {
+        headers.set('Authorization', `Bearer ${activeTok}`);
+        headers.set('X-Admin-Token', activeTok);
+      }
+
+      const resp = await fetch(url, {
+        ...options,
+        credentials: 'include',
+        headers,
+      });
+
+      if (resp.status === 401 && isVerifiedOwnerUser(auth.currentUser)) {
+        const fresh = await getFreshOwnerToken(true);
+        if (fresh) {
+          let nextCsrf: string | null = activeCsrf;
+          try {
+            const sessResp = await fetch('/api/admin/session', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { Authorization: `Bearer ${fresh}` },
+            });
+            if (sessResp.ok) {
+              const sessData = (await sessResp.json()) as { csrfToken?: string };
+              if (sessData.csrfToken) {
+                nextCsrf = sessData.csrfToken;
+                csrfRef.current = nextCsrf;
+              }
+            }
+          } catch {
+            // fallback to refreshed Firebase token
+          }
+          setAdminSession(
+            fresh,
+            getFirebaseUserEmail(auth.currentUser) || adminEmail || OWNER_ADMIN_EMAIL,
+            'firebase',
+            nextCsrf
+          );
+          const retryHeaders = new Headers(options.headers || {});
+          if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && nextCsrf) {
+            retryHeaders.set('X-CSRF-Token', nextCsrf);
+          }
+          retryHeaders.set('Authorization', `Bearer ${fresh}`);
+          retryHeaders.set('X-Admin-Token', fresh);
+          return fetch(url, {
+            ...options,
+            credentials: 'include',
+            headers: retryHeaders,
+          });
+        }
+      }
+
+      return resp;
+    },
+    [adminEmail, setAdminSession]
+  );
+
+  // Auth / Login state
   const [authError, setAuthError] = useState<string | null>(null);
   const [backendAuthError, setBackendAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [loginEmail, setLoginEmail] = useState(OWNER_ADMIN_EMAIL);
   const [loginPassword, setLoginPassword] = useState('');
-  const [adminStatusInfo, setAdminStatusInfo] = useState<{
-    passwordLoginEnabled: boolean;
-    backend: string;
-    dbConnected: boolean;
-    dbError: string | null;
-  }>({
-    passwordLoginEnabled: false,
-    backend: 'unknown',
-    dbConnected: true,
-    dbError: null,
-  });
+  const [bootstrapPassword, setBootstrapPassword] = useState('');
+  const [bootstrapConfirm, setBootstrapConfirm] = useState('');
 
-  const isFirebaseOwner = adminAuthMode === 'firebase' && Boolean(auth.currentUser && isVerifiedOwnerUser(auth.currentUser));
+  const isFirebaseOwner =
+    adminAuthMode === 'firebase' && Boolean(auth.currentUser && isVerifiedOwnerUser(auth.currentUser));
+  const isHostingerMysql =
+    gatewayConfig.backend === 'hostinger-mysql' || adminStatusInfo.backend === 'hostinger-mysql';
 
-  // Dashboard state
-  const [tab, setTab] = useState<AdminTab>('cashfree');
+  // Dashboard navigation & settings state
+  const [tab, setTab] = useState<AdminTab>('products');
   const [cfSettings, setCfSettings] = useState<AdminCashfreeSettings>({
     enabled: true,
     appId: '',
@@ -189,26 +338,61 @@ const AdminPageInner: React.FC = () => {
   const [pixelSaving, setPixelSaving] = useState(false);
   const [pixelBanner, setPixelBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // Orders state
   const [nodeOrders, setNodeOrders] = useState<Order[]>([]);
   const [fsOrders, setFsOrders] = useState<Order[]>([]);
+  const [orderSearch, setOrderSearch] = useState('');
+  const [orderPayFilter, setOrderPayFilter] = useState<'ALL' | 'PAID' | 'PENDING' | 'FAILED'>('ALL');
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const syncedOrderSigRef = useRef<Map<string, string>>(new Map());
 
+  // Customer Chat state
   const [chatMsgs, setChatMsgs] = useState<SupportChatMessage[]>([]);
   const [activePhone, setActivePhone] = useState<string>('');
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
 
+  // Categories state
+  const [adminCategories, setAdminCategories] = useState<CollectionInfo[]>(
+    liveStoreCategories.length ? liveStoreCategories : COLLECTIONS
+  );
+  const [catDrafts, setCatDrafts] = useState<Record<string, CollectionInfo>>({});
+  const [newCatLabel, setNewCatLabel] = useState('');
+  const [newCatSlug, setNewCatSlug] = useState('');
+  const [newCatTheme, setNewCatTheme] = useState<CategoryTheme>('yellow');
+  const [newCatOrder, setNewCatOrder] = useState('5');
+  const [newCatOnHome, setNewCatOnHome] = useState(true);
+  const [savingCatSlug, setSavingCatSlug] = useState<string | null>(null);
+  const [confirmDeleteCatSlug, setConfirmDeleteCatSlug] = useState<string | null>(null);
+  const [catReassignMap, setCatReassignMap] = useState<Record<string, string>>({});
+
+  // Products state
   const [adminProducts, setAdminProducts] = useState<Product[]>(liveStoreProducts);
   const [prodSearch, setProdSearch] = useState('');
+  const [prodCatFilter, setProdCatFilter] = useState('ALL');
   const [prodLimit, setProdLimit] = useState(24);
+  const [showCreateProduct, setShowCreateProduct] = useState(false);
   const [newProdTitle, setNewProdTitle] = useState('');
   const [newProdCategory, setNewProdCategory] = useState('shirt-short');
   const [newProdPrice, setNewProdPrice] = useState('599');
   const [newProdMrp, setNewProdMrp] = useState('1499');
-  const [newProdImage, setNewProdImage] = useState('');
+  const [newProdSizes, setNewProdSizes] = useState(DEFAULT_SIZES_TEXT);
+  const [newProdDesc, setNewProdDesc] = useState('');
+  const [newProdImages, setNewProdImages] = useState<string[]>([]);
+  const [newProdImageUrlInput, setNewProdImageUrlInput] = useState('');
   const [newProdOnHome, setNewProdOnHome] = useState(true);
+  const [uploadingTarget, setUploadingTarget] = useState<'new' | 'edit' | null>(null);
   const [savingProdId, setSavingProdId] = useState<string | null>(null);
+  const [confirmDeleteProdId, setConfirmDeleteProdId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<ProductEditDraft | null>(null);
+  const [editImageUrlInput, setEditImageUrlInput] = useState('');
+
+  // Security password change state
+  const [secCurrentPass, setSecCurrentPass] = useState('');
+  const [secNewPass, setSecNewPass] = useState('');
+  const [secConfirmPass, setSecConfirmPass] = useState('');
+  const [secSaving, setSecSaving] = useState(false);
+  const [secBanner, setSecBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const adminOrders = useMemo(() => {
     const byRef = new Map<string, Order>();
@@ -225,61 +409,56 @@ const AdminPageInner: React.FC = () => {
     });
   }, [fsOrders, nodeOrders]);
 
-  const loadAdminData = useCallback(async (overrideToken?: string) => {
-    const activeToken = overrideToken || adminToken;
-    if (!activeToken) return;
+  const syncCatDrafts = useCallback((cats: CollectionInfo[]) => {
+    const sorted = [...cats].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    setAdminCategories(sorted);
+    const nextDrafts: Record<string, CollectionInfo> = {};
+    for (const c of sorted) {
+      nextDrafts[c.slug] = {
+        ...c,
+        sortOrder: c.sortOrder ?? 0,
+        showOnHome: c.showOnHome !== false,
+        hidden: Boolean(c.hidden),
+      };
+    }
+    setCatDrafts(nextDrafts);
+  }, []);
 
-    const fetchAll = (tok: string) => {
-      const headers = makeAdminHeaders(tok);
-      return Promise.all([
-        fetch('/api/admin/cashfree', { headers }),
-        fetch('/api/admin/pixel', { headers }),
-        fetch('/api/admin/orders', { headers }),
-        fetch('/api/admin/chats', { headers }),
-        fetch('/api/admin/products', { headers }),
-      ]);
-    };
+  const loadAdminData = useCallback(async () => {
+    if (!adminAuthenticated && !adminToken) return;
 
     try {
-      let [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(activeToken);
+      const [cfRes, pxRes, ordRes, chatRes, prodRes, catRes] = await Promise.all([
+        adminFetch('/api/admin/cashfree'),
+        adminFetch('/api/admin/pixel'),
+        adminFetch('/api/admin/orders'),
+        adminFetch('/api/admin/chats'),
+        adminFetch('/api/admin/products'),
+        adminFetch('/api/admin/categories'),
+      ]);
 
-      if (cfRes.status === 401 || ordRes.status === 401) {
-        if (isVerifiedOwnerUser(auth.currentUser)) {
-          const freshToken = await getFreshOwnerToken(true);
-          if (freshToken) {
-            setAdminSession(
-              freshToken,
-              getFirebaseUserEmail(auth.currentUser) || adminEmail || OWNER_ADMIN_EMAIL,
-              'firebase'
-            );
-            [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
-          }
-        }
-      }
-
-      if (cfRes.status === 401 || ordRes.status === 401) {
-        const failedRes = cfRes.status === 401 ? cfRes : ordRes;
+      if (cfRes.status === 401 || ordRes.status === 401 || prodRes.status === 401) {
+        const failedRes = cfRes.status === 401 ? cfRes : ordRes.status === 401 ? ordRes : prodRes;
         const errPayload = await failedRes.json().catch(() => ({} as { error?: string }));
         const errMsg =
           (typeof errPayload?.error === 'string' && errPayload.error) ||
-          'Backend could not verify admin token (HTTP 401).';
+          'Admin session expired or could not be verified (HTTP 401).';
 
         if (!isVerifiedOwnerUser(auth.currentUser)) {
-          setAdminSession(null, null, null);
+          setAdminSession(null, null, null, null);
           setAuthError(errMsg);
           return;
         }
-
         setBackendAuthError(errMsg);
         return;
       }
 
-      const serverErrRes = [cfRes, pxRes, ordRes, chatRes, prodRes].find((r) => r.status >= 500);
+      const serverErrRes = [cfRes, pxRes, ordRes, chatRes, prodRes, catRes].find((r) => r.status >= 500);
       if (serverErrRes) {
         const errPayload = await serverErrRes.json().catch(() => ({} as { error?: string }));
         const errMsg =
           (typeof errPayload?.error === 'string' && errPayload.error) ||
-          `Backend database error (HTTP ${serverErrRes.status}). Verify api/config.php MySQL credentials and kidszoon_database.sql import.`;
+          `Backend database error (HTTP ${serverErrRes.status}). Check api/config.php MySQL details.`;
         setBackendAuthError(errMsg);
       } else {
         setBackendAuthError(null);
@@ -320,46 +499,41 @@ const AdminPageInner: React.FC = () => {
       }
       if (prodRes.ok) {
         const prodData = await prodRes.json();
-        if (Array.isArray(prodData.products)) setAdminProducts(prodData.products as Product[]);
+        if (Array.isArray(prodData.products)) {
+          setAdminProducts(prodData.products as Product[]);
+        }
+        if (Array.isArray(prodData.categories) && prodData.categories.length > 0) {
+          syncCatDrafts(prodData.categories as CollectionInfo[]);
+        }
+      }
+      if (catRes.ok) {
+        const catData = await catRes.json();
+        if (Array.isArray(catData.categories) && catData.categories.length > 0) {
+          syncCatDrafts(catData.categories as CollectionInfo[]);
+        }
       }
     } catch {
-      // ignore transient errors
+      // ignore transient network errors
     }
-  }, [adminToken, adminEmail, setAdminSession]);
+  }, [adminAuthenticated, adminToken, isFirebaseOwner, adminFetch, setAdminSession, syncCatDrafts]);
 
   useEffect(() => {
-    fetch('/api/admin/status')
-      .then(async (r) => {
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          setAdminStatusInfo({
-            passwordLoginEnabled: false,
-            backend: 'hostinger-mysql',
-            dbConnected: false,
-            dbError: d.error || `Backend connection failed (HTTP ${r.status}).`,
-          });
-          return;
-        }
-        setAdminStatusInfo({
-          passwordLoginEnabled: Boolean(d.passwordLoginEnabled),
-          backend: String(d.backend || 'node'),
-          dbConnected: d.dbConnected !== false,
-          dbError: null,
-        });
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!adminToken) return;
-    loadAdminData();
+    if (!adminAuthenticated && !adminToken) return;
+    void loadAdminData();
     if (!isFirebaseOwner) return;
     const unsubOrders = subscribeAdminOrders((fsList) => {
       setFsOrders(fsList.map(firestoreSummaryToOrder));
     });
     return () => unsubOrders();
-  }, [adminToken, lastAdminEventTick, isFirebaseOwner, loadAdminData]);
+  }, [adminAuthenticated, adminToken, lastAdminEventTick, isFirebaseOwner, loadAdminData]);
 
+  useEffect(() => {
+    if (adminCategories.length > 0 && !adminCategories.some((c) => c.slug === newProdCategory)) {
+      setNewProdCategory(adminCategories[0].slug);
+    }
+  }, [adminCategories, newProdCategory]);
+
+  // Auth Handlers
   const handlePasswordSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -368,6 +542,7 @@ const AdminPageInner: React.FC = () => {
     try {
       const resp = await fetch('/api/admin/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: loginEmail.trim(),
@@ -375,13 +550,56 @@ const AdminPageInner: React.FC = () => {
         }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.token) {
+      if (!resp.ok || !data.ok) {
         setAuthError(data.error || `Admin sign-in failed (HTTP ${resp.status}).`);
         return;
       }
       setLoginPassword('');
-      setAdminSession(data.token, data.email || OWNER_ADMIN_EMAIL, 'password');
-      showToast('Signed in to Hostinger Admin');
+      csrfRef.current = data.csrfToken || null;
+      setAdminSession(null, data.email || OWNER_ADMIN_EMAIL, 'password', data.csrfToken || null);
+      await refreshAdminStatus();
+      showToast('Signed in to KidsZoon Admin');
+    } catch {
+      setAuthError('Could not connect to admin backend server.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleBootstrapPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setBackendAuthError(null);
+    if (bootstrapPassword.length < 8) {
+      setAuthError('Admin password must be at least 8 characters.');
+      return;
+    }
+    if (bootstrapPassword !== bootstrapConfirm) {
+      setAuthError('Password and confirmation do not match.');
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      const resp = await fetch('/api/admin/bootstrap-password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: loginEmail.trim(),
+          password: bootstrapPassword,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        setAuthError(data.error || `Setup failed (HTTP ${resp.status}).`);
+        return;
+      }
+      setBootstrapPassword('');
+      setBootstrapConfirm('');
+      csrfRef.current = data.csrfToken || null;
+      setAdminSession(null, data.email || OWNER_ADMIN_EMAIL, 'password', data.csrfToken || null);
+      await refreshAdminStatus();
+      showToast('Owner admin password saved & signed in');
     } catch {
       setAuthError('Could not connect to admin backend server.');
     } finally {
@@ -396,7 +614,24 @@ const AdminPageInner: React.FC = () => {
     try {
       const fbUser = await signInOwnerWithGoogle();
       const token = await fbUser.getIdToken(true);
-      setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL, 'firebase');
+      const ownerEmail = getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL;
+      let csrf: string | null = null;
+      try {
+        const sessResp = await fetch('/api/admin/session', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (sessResp.ok) {
+          const sessData = (await sessResp.json()) as { csrfToken?: string };
+          csrf = sessData.csrfToken || null;
+        }
+      } catch {
+        // fallback to Firebase token
+      }
+      csrfRef.current = csrf;
+      setAdminSession(token, ownerEmail, 'firebase', csrf);
+      await refreshAdminStatus();
       showToast('Signed in as store owner');
     } catch (err) {
       setAuthError(
@@ -411,21 +646,348 @@ const AdminPageInner: React.FC = () => {
 
   const handleSignOut = async () => {
     setBackendAuthError(null);
+    await adminFetch('/api/admin/logout', { method: 'POST' }).catch(() => {});
     await signOutOwner().catch(() => {});
-    setAdminSession(null, null);
+    csrfRef.current = null;
+    tokenRef.current = null;
+    setAdminSession(null, null, null, null);
+    await refreshAdminStatus();
     showToast('Signed out');
   };
 
+  const handleLogoutAllDevices = async () => {
+    setSecBanner(null);
+    try {
+      const resp = await adminFetch('/api/admin/logout-all', { method: 'POST' });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        setSecBanner({ type: 'err', text: err.error || 'Could not revoke sessions.' });
+        return;
+      }
+      await signOutOwner().catch(() => {});
+      csrfRef.current = null;
+      tokenRef.current = null;
+      setAdminSession(null, null, null, null);
+      await refreshAdminStatus();
+      showToast('All admin sessions signed out');
+    } catch {
+      setSecBanner({ type: 'err', text: 'Network error revoking active sessions.' });
+    }
+  };
+
+  // Image Upload Helper
+  const handleUploadFiles = async (files: FileList | null, target: 'new' | 'edit') => {
+    if (!files || files.length === 0) return;
+    setUploadingTarget(target);
+    const uploadedUrls: string[] = [];
+    try {
+      for (const file of Array.from(files).slice(0, 6)) {
+        if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type)) {
+          showToast(`Skipped "${file.name}": use JPEG, PNG, or WebP`);
+          continue;
+        }
+        if (file.size > 5 * 1024 * 1024) {
+          showToast(`Skipped "${file.name}": max file size is 5 MB`);
+          continue;
+        }
+        const dataUrl = await readFileAsDataUrl(file);
+        const resp = await adminFetch('/api/admin/uploads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataUrl }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && typeof data.url === 'string') {
+          uploadedUrls.push(data.url);
+        } else {
+          showToast(data.error || `Upload failed for ${file.name}`);
+        }
+      }
+      if (uploadedUrls.length > 0) {
+        if (target === 'new') {
+          setNewProdImages((prev) => Array.from(new Set([...prev, ...uploadedUrls])).slice(0, 10));
+        } else {
+          setEditDraft((prev) =>
+            prev ? { ...prev, images: Array.from(new Set([...prev.images, ...uploadedUrls])).slice(0, 10) } : prev
+          );
+        }
+        showToast(`${uploadedUrls.length} image${uploadedUrls.length > 1 ? 's' : ''} uploaded`);
+      }
+    } catch {
+      showToast('Error uploading image');
+    } finally {
+      setUploadingTarget(null);
+    }
+  };
+
+  // Product Management Handlers
+  const handleAddProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newProdImages.length === 0) {
+      showToast('Upload at least 1 product photo or add an image URL');
+      return;
+    }
+    setSavingProdId('__NEW__');
+    try {
+      const resp = await adminFetch('/api/admin/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: newProdTitle.trim(),
+          category: newProdCategory,
+          price: Number(newProdPrice),
+          mrp: Number(newProdMrp),
+          sizes: parseSizesText(newProdSizes),
+          description: newProdDesc.trim(),
+          images: newProdImages,
+          onHome: newProdOnHome,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.product) {
+        const added = data.product as Product;
+        setAdminProducts((prev) => [added, ...prev]);
+        if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(added.category)) {
+          await upsertFirestoreProduct(added).catch(() => {});
+        }
+        setNewProdTitle('');
+        setNewProdDesc('');
+        setNewProdImages([]);
+        setNewProdImageUrlInput('');
+        setShowCreateProduct(false);
+        showToast('Product published live to storefront');
+      } else {
+        showToast(data.error || 'Could not add product');
+      }
+    } finally {
+      setSavingProdId(null);
+    }
+  };
+
+  const openEditProduct = async (p: Product) => {
+    setEditImageUrlInput('');
+    setEditDraft({
+      id: p.id,
+      title: p.title,
+      category: p.category,
+      price: String(p.price),
+      mrp: String(p.mrp || p.price),
+      sizesText: p.sizes?.length ? p.sizes.join(', ') : DEFAULT_SIZES_TEXT,
+      description: productDescriptionToText(p),
+      images: [...(p.images || [])],
+      onHome: Boolean(p.onHome),
+      hidden: Boolean(p.hidden),
+      loadingDetail: true,
+    });
+    const full = await getProductDetail(p.id).catch(() => null);
+    if (full) {
+      setEditDraft((cur) => {
+        if (!cur || cur.id !== p.id) return cur;
+        return {
+          ...cur,
+          sizesText: full.sizes?.length ? full.sizes.join(', ') : cur.sizesText,
+          description: productDescriptionToText(full) || cur.description,
+          images: full.images?.length ? [...full.images] : cur.images,
+          loadingDetail: false,
+        };
+      });
+    } else {
+      setEditDraft((cur) => (cur && cur.id === p.id ? { ...cur, loadingDetail: false } : cur));
+    }
+  };
+
+  const handleSaveEditProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDraft) return;
+    if (editDraft.images.length === 0) {
+      showToast('Keep at least 1 product image');
+      return;
+    }
+    setSavingProdId(editDraft.id);
+    try {
+      const resp = await adminFetch(`/api/admin/products/${encodeURIComponent(editDraft.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: editDraft.title.trim(),
+          category: editDraft.category,
+          price: Number(editDraft.price),
+          mrp: Number(editDraft.mrp),
+          sizes: parseSizesText(editDraft.sizesText),
+          description: editDraft.description,
+          images: editDraft.images,
+          onHome: editDraft.onHome,
+          hidden: editDraft.hidden,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.product) {
+        const updated = data.product as Product;
+        setAdminProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(updated.category)) {
+          await upsertFirestoreProduct(updated).catch(() => {});
+        }
+        setEditDraft(null);
+        showToast('Product updated live across storefront');
+      } else {
+        showToast(data.error || 'Could not save product changes');
+      }
+    } finally {
+      setSavingProdId(null);
+    }
+  };
+
+  const handlePatchProduct = async (productId: string, patch: Record<string, unknown>) => {
+    setSavingProdId(productId);
+    try {
+      const resp = await adminFetch(`/api/admin/products/${encodeURIComponent(productId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.product) {
+        const updated = data.product as Product;
+        setAdminProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(updated.category)) {
+          await upsertFirestoreProduct(updated).catch(() => {});
+        }
+        showToast('Product updated in real time');
+      } else {
+        showToast(data.error || 'Update failed');
+      }
+    } finally {
+      setSavingProdId(null);
+    }
+  };
+
+  const handleDeleteProduct = async (productId: string) => {
+    setSavingProdId(productId);
+    try {
+      const resp = await adminFetch(`/api/admin/products/${encodeURIComponent(productId)}`, {
+        method: 'DELETE',
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        setAdminProducts((prev) => prev.filter((p) => p.id !== productId));
+        setConfirmDeleteProdId(null);
+        if (editDraft?.id === productId) setEditDraft(null);
+        showToast('Product deleted from live storefront');
+      } else {
+        showToast(data.error || 'Delete failed');
+      }
+    } finally {
+      setSavingProdId(null);
+    }
+  };
+
+  // Category Management Handlers
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCatSlug('__NEW__');
+    try {
+      const resp = await adminFetch('/api/admin/categories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: newCatLabel.trim(),
+          slug: newCatSlug.trim() || undefined,
+          colorTheme: newCatTheme,
+          sortOrder: Number(newCatOrder) || adminCategories.length + 1,
+          showOnHome: newCatOnHome,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && Array.isArray(data.categories)) {
+        syncCatDrafts(data.categories as CollectionInfo[]);
+        setNewCatLabel('');
+        setNewCatSlug('');
+        setNewCatOrder(String((data.categories as CollectionInfo[]).length + 1));
+        showToast('Category added & synced live');
+      } else {
+        showToast(data.error || 'Could not create category');
+      }
+    } finally {
+      setSavingCatSlug(null);
+    }
+  };
+
+  const handleSaveCategory = async (slug: string) => {
+    const draft = catDrafts[slug];
+    if (!draft) return;
+    setSavingCatSlug(slug);
+    try {
+      const resp = await adminFetch(`/api/admin/categories/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: draft.label.trim(),
+          colorTheme: draft.colorTheme,
+          sortOrder: Number(draft.sortOrder ?? 0),
+          showOnHome: draft.showOnHome !== false,
+          hidden: Boolean(draft.hidden),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && Array.isArray(data.categories)) {
+        syncCatDrafts(data.categories as CollectionInfo[]);
+        setAdminProducts((prev) =>
+          prev.map((p) => (p.category === slug ? { ...p, categoryLabel: draft.label.trim() } : p))
+        );
+        showToast('Category updated across navigation & home');
+      } else {
+        showToast(data.error || 'Could not update category');
+      }
+    } finally {
+      setSavingCatSlug(null);
+    }
+  };
+
+  const handleDeleteCategory = async (slug: string) => {
+    const fallback =
+      catReassignMap[slug] || adminCategories.find((c) => c.slug !== slug)?.slug || '';
+    if (!fallback) {
+      showToast('At least one category must remain active');
+      return;
+    }
+    setSavingCatSlug(slug);
+    try {
+      const resp = await adminFetch(
+        `/api/admin/categories/${encodeURIComponent(slug)}?reassignTo=${encodeURIComponent(fallback)}`,
+        { method: 'DELETE' }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && Array.isArray(data.categories)) {
+        syncCatDrafts(data.categories as CollectionInfo[]);
+        const nextCat = (data.categories as CollectionInfo[]).find((c) => c.slug === fallback);
+        if (nextCat) {
+          setAdminProducts((prev) =>
+            prev.map((p) =>
+              p.category === slug
+                ? { ...p, category: nextCat.slug, categoryLabel: nextCat.label }
+                : p
+            )
+          );
+        }
+        setConfirmDeleteCatSlug(null);
+        showToast('Category deleted & products reassigned');
+      } else {
+        showToast(data.error || 'Could not delete category');
+      }
+    } finally {
+      setSavingCatSlug(null);
+    }
+  };
+
+  // Cashfree & Pixel Handlers
   const handleSaveCashfree = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
     setCfSaving(true);
     setCfBanner(null);
-
     try {
-      const resp = await fetch('/api/admin/cashfree', {
+      const resp = await adminFetch('/api/admin/cashfree', {
         method: 'PUT',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           appId: cfSettings.appId,
           secretKey: cfSecretInput.trim() || undefined,
@@ -441,7 +1003,7 @@ const AdminPageInner: React.FC = () => {
       const savedCf = data as AdminCashfreeSettings;
       setCfSettings(savedCf);
       setCfSecretInput('');
-      if (isFirebaseOwner) {
+      if (isFirebaseOwner && !isHostingerMysql) {
         await savePublicStoreSettings({
           cashfreeEnabled: savedCf.enabled,
           cashfreeEnv: savedCf.env,
@@ -462,13 +1024,11 @@ const AdminPageInner: React.FC = () => {
   };
 
   const handleTestCashfree = async () => {
-    if (!adminToken) return;
     setCfTesting(true);
     setCfBanner(null);
     try {
-      const resp = await fetch('/api/admin/cashfree/test', {
+      const resp = await adminFetch('/api/admin/cashfree/test', {
         method: 'POST',
-        headers: makeAdminHeaders(adminToken),
       });
       const data = await resp.json().catch(() => ({}));
       if (data.settings) setCfSettings(data.settings);
@@ -486,7 +1046,6 @@ const AdminPageInner: React.FC = () => {
 
   const handleSavePixel = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
     setPixelSaving(true);
     setPixelBanner(null);
 
@@ -501,9 +1060,9 @@ const AdminPageInner: React.FC = () => {
     }
 
     try {
-      const resp = await fetch('/api/admin/pixel', {
+      const resp = await adminFetch('/api/admin/pixel', {
         method: 'PUT',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pixelId: cleanId,
           enabled: pixelSettings.enabled,
@@ -516,7 +1075,7 @@ const AdminPageInner: React.FC = () => {
       }
       const savedPx = data as AdminPixelSettings;
       setPixelSettings(savedPx);
-      if (isFirebaseOwner) {
+      if (isFirebaseOwner && !isHostingerMysql) {
         await savePublicStoreSettings({
           cashfreeEnabled: cfSettings.enabled,
           cashfreeEnv: cfSettings.env,
@@ -538,19 +1097,19 @@ const AdminPageInner: React.FC = () => {
     }
   };
 
+  // Order Handlers
   const handleUpdateOrderStatus = async (orderId: string, nextStatus: string) => {
-    if (!adminToken) return;
     try {
-      const resp = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}`, {
+      const resp = await adminFetch(`/api/admin/orders/${encodeURIComponent(orderId)}`, {
         method: 'PATCH',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: nextStatus }),
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data.order) {
         const updatedOrder = data.order as Order;
         setNodeOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o)));
-        if (isFirebaseOwner) {
+        if (isFirebaseOwner && !isHostingerMysql) {
           await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
         }
         showToast('Order status updated live');
@@ -563,18 +1122,16 @@ const AdminPageInner: React.FC = () => {
   };
 
   const handleSyncPayment = async (orderId: string) => {
-    if (!adminToken) return;
     setSyncingOrderId(orderId);
     try {
-      const resp = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/sync-payment`, {
+      const resp = await adminFetch(`/api/admin/orders/${encodeURIComponent(orderId)}/sync-payment`, {
         method: 'POST',
-        headers: makeAdminHeaders(adminToken),
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data.order) {
         const updatedOrder = data.order as Order;
         setNodeOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o)));
-        if (isFirebaseOwner) {
+        if (isFirebaseOwner && !isHostingerMysql) {
           await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
         }
         showToast(`Cashfree status: ${updatedOrder.paymentStatus}`);
@@ -588,95 +1145,115 @@ const AdminPageInner: React.FC = () => {
     }
   };
 
+  // Chat Handlers
   const handleSendAdminReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken || !activePhone || !replyText.trim()) return;
+    if (!activePhone || !replyText.trim()) return;
     setSendingReply(true);
     try {
-      const resp = await fetch('/api/admin/chats/reply', {
+      const resp = await adminFetch('/api/admin/chats/reply', {
         method: 'POST',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: activePhone, body: replyText.trim() }),
       });
       if (resp.ok) {
         setReplyText('');
-        loadAdminData();
+        await loadAdminData();
+      } else {
+        const err = await resp.json().catch(() => ({}));
+        showToast(err.error || 'Could not send reply');
       }
     } finally {
       setSendingReply(false);
     }
   };
 
-  const handleAddProduct = async (e: React.FormEvent) => {
+  // Security Password Change
+  const handleUpdateSecurityPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
-    setSavingProdId('__NEW__');
+    setSecBanner(null);
+    if (secNewPass.length < 8) {
+      setSecBanner({ type: 'err', text: 'New password must be at least 8 characters.' });
+      return;
+    }
+    if (secNewPass !== secConfirmPass) {
+      setSecBanner({ type: 'err', text: 'New password and confirmation do not match.' });
+      return;
+    }
+    setSecSaving(true);
     try {
-      const resp = await fetch('/api/admin/products', {
-        method: 'POST',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
+      const resp = await adminFetch('/api/admin/security/password', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: newProdTitle.trim(),
-          category: newProdCategory,
-          price: Number(newProdPrice),
-          mrp: Number(newProdMrp),
-          image: newProdImage.trim(),
-          onHome: newProdOnHome,
+          currentPassword: secCurrentPass,
+          newPassword: secNewPass,
         }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data.product) {
-        const added = data.product as Product;
-        setAdminProducts((prev) => [added, ...prev]);
-        if (isFirebaseOwner) {
-          await upsertFirestoreProduct(added).catch(() => {});
-        }
-        setNewProdTitle('');
-        setNewProdImage('');
-        showToast('Product published live to storefront');
-      } else {
-        showToast(data.error || 'Could not add product');
+      if (!resp.ok || !data.ok) {
+        setSecBanner({ type: 'err', text: data.error || 'Failed to update password.' });
+        return;
       }
-    } finally {
-      setSavingProdId(null);
-    }
-  };
-
-  const handlePatchProduct = async (productId: string, patch: Record<string, unknown>) => {
-    if (!adminToken) return;
-    setSavingProdId(productId);
-    try {
-      const resp = await fetch(`/api/admin/products/${encodeURIComponent(productId)}`, {
-        method: 'PATCH',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify(patch),
+      if (data.csrfToken) {
+        csrfRef.current = data.csrfToken;
+        setAdminSession(tokenRef.current, adminEmail || OWNER_ADMIN_EMAIL, 'password', data.csrfToken);
+      }
+      setSecCurrentPass('');
+      setSecNewPass('');
+      setSecConfirmPass('');
+      await refreshAdminStatus();
+      setSecBanner({
+        type: 'ok',
+        text: data.message || 'Owner admin password updated securely and session rotated.',
       });
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data.product) {
-        const updated = data.product as Product;
-        setAdminProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-        if (isFirebaseOwner) {
-          await upsertFirestoreProduct(updated).catch(() => {});
-        }
-        showToast('Product updated in real time');
-      } else {
-        showToast(data.error || 'Update failed');
-      }
+      showToast('Admin password updated');
+    } catch {
+      setSecBanner({ type: 'err', text: 'Network error updating admin password.' });
     } finally {
-      setSavingProdId(null);
+      setSecSaving(false);
     }
   };
 
+  // Filtered Lists
   const filteredAdminProducts = useMemo(() => {
     const q = prodSearch.trim().toLowerCase();
-    if (!q) return adminProducts;
-    return adminProducts.filter(
-      (p) =>
+    return adminProducts.filter((p) => {
+      if (prodCatFilter !== 'ALL' && p.category !== prodCatFilter) return false;
+      if (!q) return true;
+      return (
         p.title.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
-        p.categoryLabel.toLowerCase().includes(q)
-    );
-  }, [adminProducts, prodSearch]);
+        p.categoryLabel.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q)
+      );
+    });
+  }, [adminProducts, prodSearch, prodCatFilter]);
+
+  const filteredOrders = useMemo(() => {
+    const q = orderSearch.trim().toLowerCase();
+    return adminOrders.filter((ord) => {
+      if (orderPayFilter !== 'ALL' && (ord.paymentStatus || 'PENDING') !== orderPayFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const fullName = `${ord.address.fname || ''} ${ord.address.lname || ''}`.toLowerCase();
+      return (
+        ord.ref.toLowerCase().includes(q) ||
+        fullName.includes(q) ||
+        (ord.address.number || '').toLowerCase().includes(q) ||
+        (ord.address.city || '').toLowerCase().includes(q)
+      );
+    });
+  }, [adminOrders, orderSearch, orderPayFilter]);
+
+  const categoryProductCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const p of adminProducts) {
+      counts[p.category] = (counts[p.category] || 0) + 1;
+    }
+    return counts;
+  }, [adminProducts]);
 
   const chatPhones = useMemo(() => {
     const map = new Map<string, { phone: string; name: string; lastBody: string; time: string }>();
@@ -706,7 +1283,8 @@ const AdminPageInner: React.FC = () => {
 
   const webhookUrl = `${window.location.origin}/api/payments/cashfree/webhook`;
 
-  if (!adminToken) {
+  // Sign-In Screen
+  if (!adminAuthenticated && !adminToken) {
     return (
       <main id="main" style={{ background: 'var(--kz-paper)', minHeight: '72vh', padding: '44px 0 72px' }}>
         <div className="page-width" style={{ maxWidth: 480 }}>
@@ -715,7 +1293,7 @@ const AdminPageInner: React.FC = () => {
               Owner Admin Sign In
             </h1>
             <p className="muted" style={{ marginBottom: 18, fontSize: 13.5 }}>
-              Restricted to the store owner ({OWNER_ADMIN_EMAIL}). Sign in to manage Cashfree keys, live orders, products, and Facebook Pixel.
+              Protected by HTTP-only session cookies, CSRF validation, and salted password hashing for {OWNER_ADMIN_EMAIL}.
             </p>
 
             {adminStatusInfo.dbError && (
@@ -726,7 +1304,71 @@ const AdminPageInner: React.FC = () => {
 
             {authError && <div className="kzx-msg error" style={{ marginBottom: 14 }}>{authError}</div>}
 
-            {adminStatusInfo.passwordLoginEnabled && (
+            {!adminStatusLoaded ? (
+              <p className="muted" style={{ fontSize: 13.5, marginBottom: 18 }}>Checking admin session…</p>
+            ) : adminStatusInfo.bootstrapAllowed ? (
+              <form onSubmit={handleBootstrapPassword} style={{ marginBottom: 18 }}>
+                <div
+                  style={{
+                    background: '#faf9f4',
+                    border: '1px solid var(--c2)',
+                    borderRadius: 8,
+                    padding: 12,
+                    fontSize: 12.5,
+                    marginBottom: 14,
+                  }}
+                >
+                  <strong>First-Time Admin Setup:</strong> Create your owner password below (stored securely with salted hashing — never plaintext).
+                </div>
+                <div className="hz-field" style={{ marginBottom: 10 }}>
+                  <label className="form-label" htmlFor="admBootEmail">Owner Email</label>
+                  <input
+                    id="admBootEmail"
+                    type="email"
+                    className="form-control"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                  />
+                </div>
+                <div className="hz-field" style={{ marginBottom: 10 }}>
+                  <label className="form-label" htmlFor="admBootPass">Create Admin Password (min 8 chars)</label>
+                  <input
+                    id="admBootPass"
+                    type="password"
+                    minLength={8}
+                    className="form-control"
+                    placeholder="Choose a strong password"
+                    required
+                    value={bootstrapPassword}
+                    onChange={(e) => setBootstrapPassword(e.target.value)}
+                  />
+                </div>
+                <div className="hz-field" style={{ marginBottom: 14 }}>
+                  <label className="form-label" htmlFor="admBootPass2">Confirm Password</label>
+                  <input
+                    id="admBootPass2"
+                    type="password"
+                    minLength={8}
+                    className="form-control"
+                    placeholder="Re-enter password"
+                    required
+                    value={bootstrapConfirm}
+                    onChange={(e) => setBootstrapConfirm(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="hz-btn hz-btn--block"
+                  disabled={authSubmitting}
+                >
+                  {authSubmitting ? 'Setting up…' : 'Set Owner Password & Open Admin'}
+                </button>
+                <div style={{ textAlign: 'center', margin: '12px 0', fontSize: 12, opacity: 0.65 }}>
+                  OR
+                </div>
+              </form>
+            ) : adminStatusInfo.passwordLoginEnabled ? (
               <form onSubmit={handlePasswordSignIn} style={{ marginBottom: 18 }}>
                 <div className="hz-field" style={{ marginBottom: 10 }}>
                   <label className="form-label" htmlFor="admEmail">Owner Email</label>
@@ -762,11 +1404,15 @@ const AdminPageInner: React.FC = () => {
                   OR
                 </div>
               </form>
-            )}
+            ) : null}
 
             <button
               type="button"
-              className={adminStatusInfo.passwordLoginEnabled ? 'hz-btn hz-btn--secondary hz-btn--block' : 'hz-btn hz-btn--block'}
+              className={
+                adminStatusInfo.passwordLoginEnabled || adminStatusInfo.bootstrapAllowed
+                  ? 'hz-btn hz-btn--secondary hz-btn--block'
+                  : 'hz-btn hz-btn--block'
+              }
               disabled={authSubmitting}
               onClick={handleGoogleSignIn}
             >
@@ -799,13 +1445,13 @@ const AdminPageInner: React.FC = () => {
     );
   }
 
-  const isHostingerMysql =
-    gatewayConfig.backend === 'hostinger-mysql' || adminStatusInfo.backend === 'hostinger-mysql';
+  const visibleCatalogCount = adminProducts.filter((p) => !p.hidden).length;
+  const visibleCategoryCount = adminCategories.filter((c) => !c.hidden).length;
 
   return (
     <main id="main" style={{ background: 'var(--kz-paper)', minHeight: '76vh', padding: '32px 0 72px' }}>
-      <div className="page-width" style={{ maxWidth: 1120 }}>
-        {/* Admin Top Header */}
+      <div className="page-width" style={{ maxWidth: 1140 }}>
+        {/* Admin Header */}
         <div
           style={{
             display: 'flex',
@@ -813,18 +1459,18 @@ const AdminPageInner: React.FC = () => {
             alignItems: 'center',
             flexWrap: 'wrap',
             gap: 16,
-            marginBottom: 24,
-            paddingBottom: 18,
+            marginBottom: 22,
+            paddingBottom: 16,
             borderBottom: '1px solid var(--c2)',
           }}
         >
           <div>
             <h1 className="h3" style={{ margin: 0 }}>
-              KidsZoon Owner Admin
+              KidsZoon Store Admin
             </h1>
             <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
-              Signed in as <strong>{adminEmail}</strong> ·{' '}
-              {isHostingerMysql ? 'Connected to Hostinger MySQL (Real-Time Sync)' : 'Connected to Live Backend'}
+              Signed in as <strong>{adminEmail || OWNER_ADMIN_EMAIL}</strong> ·{' '}
+              {isHostingerMysql ? 'Hostinger MySQL (Live Storefront Sync)' : 'Live Backend (Real-Time Sync)'}
             </p>
           </div>
 
@@ -868,8 +1514,8 @@ const AdminPageInner: React.FC = () => {
                 className="hz-btn hz-btn--secondary"
                 style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
                 onClick={async () => {
-                  const fresh = await getFreshOwnerToken(true);
-                  await loadAdminData(fresh || undefined);
+                  await refreshAdminStatus();
+                  await loadAdminData();
                 }}
               >
                 Retry Session
@@ -887,72 +1533,75 @@ const AdminPageInner: React.FC = () => {
           </div>
         )}
 
-        {/* Metrics Strip */}
+        {/* Metrics Strip (restrained hairline cards, tabular numbers) */}
         <div
           style={{
             display: 'grid',
             gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-            gap: 14,
-            marginBottom: 24,
+            gap: 12,
+            marginBottom: 22,
           }}
         >
           <div className="acc-card" style={{ margin: 0, background: 'var(--kz-yellow)' }}>
-            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.8 }}>Cashfree Gateway</div>
-            <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>
-              {cfSettings.appId && cfSettings.hasSecretKey
-                ? cfSettings.enabled
-                  ? `Active (${cfSettings.env.toUpperCase()})`
-                  : 'Paused'
-                : 'Add API Keys'}
+            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.78 }}>Catalog &amp; Categories</div>
+            <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+              {visibleCatalogCount} Products · {visibleCategoryCount} Categories
             </div>
-            <div style={{ fontSize: 12, marginTop: 4 }}>
-              Hosted payment link flow (2022-01-01)
-            </div>
+            <div style={{ fontSize: 12, marginTop: 4 }}>Instant live storefront updates</div>
           </div>
 
           <div className="acc-card" style={{ margin: 0, background: 'var(--kz-teal)' }}>
-            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.8 }}>Live Orders</div>
-            <div style={{ fontSize: 24, fontWeight: 800, marginTop: 4 }}>{adminOrders.length}</div>
-            <div style={{ fontSize: 12, marginTop: 4 }}>Real-time order updates</div>
+            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.78 }}>Orders &amp; Paid Revenue</div>
+            <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+              {adminOrders.length} Orders · {formatINR(paidRevenue)}
+            </div>
+            <div style={{ fontSize: 12, marginTop: 4 }}>Real-time checkout tracking</div>
           </div>
 
           <div className="acc-card" style={{ margin: 0, background: 'var(--kz-blush)' }}>
-            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.8 }}>Facebook (Meta) Pixel</div>
-            <div style={{ fontSize: 18, fontWeight: 800, marginTop: 4, wordBreak: 'break-all' }}>
-              {pixelSettings.pixelId
-                ? pixelSettings.enabled
-                  ? pixelSettings.pixelId
-                  : 'Paused'
-                : 'Not Set'}
+            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.78 }}>Cashfree &amp; Meta Pixel</div>
+            <div style={{ fontSize: 18, fontWeight: 800, marginTop: 4, wordBreak: 'break-word' }}>
+              {cfSettings.appId && cfSettings.hasSecretKey
+                ? cfSettings.enabled
+                  ? `Cashfree ${cfSettings.env.toUpperCase()}`
+                  : 'Cashfree Paused'
+                : 'Cashfree Setup Needed'}
             </div>
-            <div style={{ fontSize: 12, marginTop: 4 }}>
-              Paid Revenue: {formatINR(paidRevenue)} · {adminProducts.filter((p) => !p.hidden).length} items
+            <div style={{ fontSize: 12, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+              Pixel: {pixelSettings.pixelId ? (pixelSettings.enabled ? pixelSettings.pixelId : 'Paused') : 'Not Set'}
             </div>
           </div>
         </div>
 
-        {/* Navigation Tabs */}
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 22 }}>
-          <button
-            type="button"
-            className={`hz-pill ${tab === 'cashfree' ? 'is-active' : ''}`}
-            onClick={() => setTab('cashfree')}
-          >
-            Cashfree &amp; Facebook Pixel
-          </button>
-          <button
-            type="button"
-            className={`hz-pill ${tab === 'orders' ? 'is-active' : ''}`}
-            onClick={() => setTab('orders')}
-          >
-            Live Orders ({adminOrders.length})
-          </button>
+        {/* Workspace Navigation Tabs */}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 20 }}>
           <button
             type="button"
             className={`hz-pill ${tab === 'products' ? 'is-active' : ''}`}
             onClick={() => setTab('products')}
           >
             Products ({adminProducts.length})
+          </button>
+          <button
+            type="button"
+            className={`hz-pill ${tab === 'categories' ? 'is-active' : ''}`}
+            onClick={() => setTab('categories')}
+          >
+            Categories ({adminCategories.length})
+          </button>
+          <button
+            type="button"
+            className={`hz-pill ${tab === 'orders' ? 'is-active' : ''}`}
+            onClick={() => setTab('orders')}
+          >
+            Orders ({adminOrders.length})
+          </button>
+          <button
+            type="button"
+            className={`hz-pill ${tab === 'cashfree' ? 'is-active' : ''}`}
+            onClick={() => setTab('cashfree')}
+          >
+            Cashfree &amp; Pixel
           </button>
           <button
             type="button"
@@ -963,14 +1612,1185 @@ const AdminPageInner: React.FC = () => {
           </button>
           <button
             type="button"
+            className={`hz-pill ${tab === 'security' ? 'is-active' : ''}`}
+            onClick={() => setTab('security')}
+          >
+            Security
+          </button>
+          <button
+            type="button"
             className={`hz-pill ${tab === 'hostinger' ? 'is-active' : ''}`}
             onClick={() => setTab('hostinger')}
           >
-            Hostinger Export (ZIP + SQL)
+            Hostinger Export
           </button>
         </div>
 
-        {/* TAB 1: CASHFREE GATEWAY (PUBLIC KEY + SECRET KEY ONLY) */}
+        {/* TAB: PRODUCTS MANAGEMENT (Create, Edit All Fields, Multi-Image Upload, Delete) */}
+        {tab === 'products' && (
+          <div className="acc-card">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 12,
+                marginBottom: 18,
+              }}
+            >
+              <div>
+                <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
+                  Products Catalog ({filteredAdminProducts.length})
+                </h2>
+                <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                  Create, edit, upload images, hide, or delete products — visible immediately to all shoppers without deploying.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                <select
+                  className="form-select"
+                  style={{ width: 'auto', minWidth: 160 }}
+                  value={prodCatFilter}
+                  onChange={(e) => {
+                    setProdCatFilter(e.target.value);
+                    setProdLimit(24);
+                  }}
+                >
+                  <option value="ALL">All Categories</option>
+                  {adminCategories.map((c) => (
+                    <option key={c.slug} value={c.slug}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="search"
+                  className="form-control"
+                  style={{ width: 230 }}
+                  placeholder="Search title or ID…"
+                  value={prodSearch}
+                  onChange={(e) => {
+                    setProdSearch(e.target.value);
+                    setProdLimit(24);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="hz-btn"
+                  onClick={() => setShowCreateProduct((v) => !v)}
+                >
+                  {showCreateProduct ? 'Close Form' : '+ Add Product'}
+                </button>
+              </div>
+            </div>
+
+            {showCreateProduct && (
+              <form
+                onSubmit={handleAddProduct}
+                style={{
+                  background: '#faf9f4',
+                  border: '1px solid var(--c2)',
+                  borderRadius: 10,
+                  padding: 18,
+                  marginBottom: 22,
+                }}
+              >
+                <strong style={{ display: 'block', marginBottom: 12, fontSize: 15 }}>
+                  Add New Product
+                </strong>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: 12,
+                  }}
+                >
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPTitle">Product Title *</label>
+                    <input
+                      id="newPTitle"
+                      className="form-control"
+                      placeholder="e.g. Cotton Printed Boys Co-ord Set"
+                      required
+                      value={newProdTitle}
+                      onChange={(e) => setNewProdTitle(e.target.value)}
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPCat">Category *</label>
+                    <select
+                      id="newPCat"
+                      className="form-select"
+                      value={newProdCategory}
+                      onChange={(e) => setNewProdCategory(e.target.value)}
+                    >
+                      {adminCategories.map((c) => (
+                        <option key={c.slug} value={c.slug}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPPrice">Selling Price (₹) *</label>
+                    <input
+                      id="newPPrice"
+                      type="number"
+                      min={1}
+                      className="form-control"
+                      required
+                      value={newProdPrice}
+                      onChange={(e) => setNewProdPrice(e.target.value)}
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPMrp">MRP (₹) *</label>
+                    <input
+                      id="newPMrp"
+                      type="number"
+                      min={1}
+                      className="form-control"
+                      required
+                      value={newProdMrp}
+                      onChange={(e) => setNewProdMrp(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                    gap: 12,
+                    marginTop: 12,
+                  }}
+                >
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPSizes">Sizes (comma-separated)</label>
+                    <input
+                      id="newPSizes"
+                      className="form-control"
+                      value={newProdSizes}
+                      onChange={(e) => setNewProdSizes(e.target.value)}
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPDesc">Description</label>
+                    <textarea
+                      id="newPDesc"
+                      rows={2}
+                      className="form-control"
+                      placeholder="Fabric details, fit notes, wash care…"
+                      value={newProdDesc}
+                      onChange={(e) => setNewProdDesc(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ marginTop: 14 }}>
+                  <label className="form-label">Product Images (Upload JPEG/PNG/WebP up to 5 MB or Add URL)</label>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <label
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 38, padding: '0 14px', fontSize: 13, cursor: 'pointer', margin: 0 }}
+                    >
+                      {uploadingTarget === 'new' ? 'Uploading…' : 'Upload Photos'}
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        multiple
+                        hidden
+                        disabled={uploadingTarget !== null}
+                        onChange={(e) => {
+                          void handleUploadFiles(e.target.files, 'new');
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                    </label>
+                    <input
+                      className="form-control"
+                      style={{ flex: '1 1 220px', maxWidth: 360 }}
+                      placeholder="Or paste image URL (https://... or /assets/...)"
+                      value={newProdImageUrlInput}
+                      onChange={(e) => setNewProdImageUrlInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 38, padding: '0 14px', fontSize: 13 }}
+                      onClick={() => {
+                        const clean = newProdImageUrlInput.trim();
+                        if (!clean.startsWith('/assets/') && !/^https?:\/\//i.test(clean)) {
+                          showToast('Image URL must start with https:// or /assets/');
+                          return;
+                        }
+                        setNewProdImages((prev) => Array.from(new Set([...prev, clean])).slice(0, 10));
+                        setNewProdImageUrlInput('');
+                      }}
+                    >
+                      Add URL
+                    </button>
+                  </div>
+
+                  {newProdImages.length > 0 && (
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 10 }}>
+                      {newProdImages.map((imgUrl, idx) => (
+                        <div
+                          key={imgUrl + idx}
+                          style={{
+                            position: 'relative',
+                            width: 72,
+                            height: 72,
+                            border: '1px solid var(--c2)',
+                            borderRadius: 6,
+                            background: '#fff',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <img
+                            src={toThumbUrl(imgUrl)}
+                            alt={`Preview ${idx + 1}`}
+                            style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                          />
+                          <button
+                            type="button"
+                            aria-label="Remove image"
+                            onClick={() =>
+                              setNewProdImages((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            style={{
+                              position: 'absolute',
+                              top: 2,
+                              right: 2,
+                              width: 20,
+                              height: 20,
+                              borderRadius: '50%',
+                              background: 'rgba(20,20,20,0.8)',
+                              color: '#fff',
+                              fontSize: 12,
+                              lineHeight: '20px',
+                              textAlign: 'center',
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 10,
+                    marginTop: 16,
+                  }}
+                >
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={newProdOnHome}
+                      onChange={(e) => setNewProdOnHome(e.target.checked)}
+                    />
+                    Show on Home Page
+                  </label>
+                  <button type="submit" className="hz-btn" disabled={savingProdId === '__NEW__'}>
+                    {savingProdId === '__NEW__' ? 'Publishing…' : 'Publish Product Live'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Full Edit Product Drawer/Panel */}
+            {editDraft && (
+              <form
+                onSubmit={handleSaveEditProduct}
+                style={{
+                  background: '#fff',
+                  border: '2px solid var(--kz-ink)',
+                  borderRadius: 10,
+                  padding: 18,
+                  marginBottom: 22,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 10,
+                    marginBottom: 14,
+                  }}
+                >
+                  <div>
+                    <strong style={{ fontSize: 16 }}>Edit Product: {editDraft.title}</strong>
+                    {editDraft.loadingDetail && (
+                      <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>
+                        Loading full product details…
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="hz-btn hz-btn--secondary"
+                    style={{ minHeight: 34, padding: '0 12px', fontSize: 12 }}
+                    onClick={() => setEditDraft(null)}
+                  >
+                    Cancel Edit
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: 12,
+                  }}
+                >
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPTitle">Title *</label>
+                    <input
+                      id="editPTitle"
+                      className="form-control"
+                      required
+                      value={editDraft.title}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, title: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPCat">Category *</label>
+                    <select
+                      id="editPCat"
+                      className="form-select"
+                      value={editDraft.category}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, category: e.target.value } : prev))
+                      }
+                    >
+                      {adminCategories.map((c) => (
+                        <option key={c.slug} value={c.slug}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPPrice">Selling Price (₹) *</label>
+                    <input
+                      id="editPPrice"
+                      type="number"
+                      min={1}
+                      className="form-control"
+                      required
+                      value={editDraft.price}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, price: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPMrp">MRP (₹) *</label>
+                    <input
+                      id="editPMrp"
+                      type="number"
+                      min={1}
+                      className="form-control"
+                      required
+                      value={editDraft.mrp}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, mrp: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                    gap: 12,
+                    marginTop: 12,
+                  }}
+                >
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPSizes">Sizes (comma-separated)</label>
+                    <input
+                      id="editPSizes"
+                      className="form-control"
+                      value={editDraft.sizesText}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, sizesText: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPDesc">Description</label>
+                    <textarea
+                      id="editPDesc"
+                      rows={3}
+                      className="form-control"
+                      value={editDraft.description}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, description: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div style={{ marginTop: 14 }}>
+                  <label className="form-label">Product Images ({editDraft.images.length}/10)</label>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <label
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 36, padding: '0 14px', fontSize: 12, cursor: 'pointer', margin: 0 }}
+                    >
+                      {uploadingTarget === 'edit' ? 'Uploading…' : '+ Upload Images'}
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        multiple
+                        hidden
+                        disabled={uploadingTarget !== null}
+                        onChange={(e) => {
+                          void handleUploadFiles(e.target.files, 'edit');
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                    </label>
+                    <input
+                      className="form-control"
+                      style={{ flex: '1 1 220px', maxWidth: 340 }}
+                      placeholder="Add image URL (https://... or /assets/...)"
+                      value={editImageUrlInput}
+                      onChange={(e) => setEditImageUrlInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 36, padding: '0 14px', fontSize: 12 }}
+                      onClick={() => {
+                        const clean = editImageUrlInput.trim();
+                        if (!clean.startsWith('/assets/') && !/^https?:\/\//i.test(clean)) {
+                          showToast('Image URL must start with https:// or /assets/');
+                          return;
+                        }
+                        setEditDraft((prev) =>
+                          prev
+                            ? { ...prev, images: Array.from(new Set([...prev.images, clean])).slice(0, 10) }
+                            : prev
+                        );
+                        setEditImageUrlInput('');
+                      }}
+                    >
+                      Add URL
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 10 }}>
+                    {editDraft.images.map((imgUrl, idx) => (
+                      <div
+                        key={imgUrl + idx}
+                        style={{
+                          width: 88,
+                          border: idx === 0 ? '2px solid var(--kz-ink)' : '1px solid var(--c2)',
+                          borderRadius: 6,
+                          padding: 4,
+                          background: '#fff',
+                          textAlign: 'center',
+                        }}
+                      >
+                        <img
+                          src={toThumbUrl(imgUrl)}
+                          alt={`Product ${idx + 1}`}
+                          style={{ width: '100%', height: 64, objectFit: 'contain', display: 'block' }}
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, gap: 4 }}>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              setEditDraft((prev) => {
+                                if (!prev || idx === 0) return prev;
+                                const copy = [...prev.images];
+                                const [picked] = copy.splice(idx, 1);
+                                copy.unshift(picked);
+                                return { ...prev, images: copy };
+                              })
+                            }
+                            style={{ fontSize: 11, padding: '1px 5px', border: '1px solid var(--c2)', borderRadius: 4 }}
+                          >
+                            {idx === 0 ? 'Main' : 'Make 1st'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditDraft((prev) =>
+                                prev ? { ...prev, images: prev.images.filter((_, i) => i !== idx) } : prev
+                              )
+                            }
+                            style={{ fontSize: 11, padding: '1px 6px', border: '1px solid var(--c2)', borderRadius: 4 }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 12,
+                    marginTop: 16,
+                  }}
+                >
+                  <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={editDraft.onHome}
+                        onChange={(e) =>
+                          setEditDraft((prev) => (prev ? { ...prev, onHome: e.target.checked } : prev))
+                        }
+                      />
+                      Show on Home Page
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={editDraft.hidden}
+                        onChange={(e) =>
+                          setEditDraft((prev) => (prev ? { ...prev, hidden: e.target.checked } : prev))
+                        }
+                      />
+                      Hidden from Storefront
+                    </label>
+                  </div>
+                  <button type="submit" className="hz-btn" disabled={savingProdId === editDraft.id}>
+                    {savingProdId === editDraft.id ? 'Saving…' : 'Save Product Changes'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {filteredAdminProducts.slice(0, prodLimit).map((p) => (
+                <div
+                  key={p.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 12,
+                    border: '1px solid var(--c2)',
+                    borderRadius: 8,
+                    padding: 10,
+                    background: p.hidden ? '#f8f5f0' : '#fff',
+                    opacity: p.hidden ? 0.68 : 1,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 240, flex: '1 1 300px' }}>
+                    <img
+                      src={toThumbUrl(p.images[0] || '')}
+                      alt={p.title}
+                      width={54}
+                      height={54}
+                      loading="lazy"
+                      decoding="async"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        const orig = p.images[0] || '';
+                        if (!img.dataset.fullTried && toThumbUrl(orig) !== orig) {
+                          img.dataset.fullTried = '1';
+                          img.src = orig;
+                          return;
+                        }
+                        if (!img.dataset.webpTried && /\.(jpe?g|png)$/i.test(orig)) {
+                          img.dataset.webpTried = '1';
+                          img.src = orig.replace(/\.(jpe?g|png)$/i, '.webp');
+                        }
+                      }}
+                      style={{
+                        width: 54,
+                        height: 54,
+                        objectFit: 'contain',
+                        borderRadius: 6,
+                        border: '1px solid var(--c2)',
+                        background: '#fff',
+                      }}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ display: 'block', fontSize: 13.5, lineHeight: 1.3 }}>
+                        {p.title}
+                      </strong>
+                      <span className="muted" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                        {p.categoryLabel} · {formatINR(p.price)}{' '}
+                        {p.mrp > p.price ? `(MRP ${formatINR(p.mrp)})` : ''} · {p.images.length} photos
+                      </span>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                      onClick={() => void openEditProduct(p)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                      disabled={savingProdId === p.id}
+                      onClick={() => handlePatchProduct(p.id, { onHome: !p.onHome })}
+                    >
+                      {p.onHome ? 'Home: ON' : 'Home: OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                      disabled={savingProdId === p.id}
+                      onClick={() => handlePatchProduct(p.id, { hidden: !p.hidden })}
+                    >
+                      {p.hidden ? 'Show' : 'Hide'}
+                    </button>
+                    {confirmDeleteProdId === p.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="hz-btn"
+                          style={{ minHeight: 32, padding: '0 10px', fontSize: 12, background: '#b3261e', color: '#fff' }}
+                          disabled={savingProdId === p.id}
+                          onClick={() => void handleDeleteProduct(p.id)}
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          className="hz-btn hz-btn--secondary"
+                          style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                          onClick={() => setConfirmDeleteProdId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="hz-btn hz-btn--secondary"
+                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12, color: '#b3261e' }}
+                        onClick={() => setConfirmDeleteProdId(p.id)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="hz-btn hz-btn--secondary"
+                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                      onClick={() => navigate(`/product/${p.id}`)}
+                    >
+                      View
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {filteredAdminProducts.length > prodLimit && (
+              <div style={{ textAlign: 'center', marginTop: 16 }}>
+                <button
+                  type="button"
+                  className="hz-btn hz-btn--secondary"
+                  onClick={() => setProdLimit((l) => l + 36)}
+                >
+                  Show more ({filteredAdminProducts.length - prodLimit} remaining)
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB: CATEGORIES MANAGEMENT */}
+        {tab === 'categories' && (
+          <div className="acc-card">
+            <div style={{ marginBottom: 18 }}>
+              <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
+                Categories &amp; Storefront Collections
+              </h2>
+              <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                Add, rename, reorder, theme, hide, or delete categories. Navigation menus and home page sections update live for all shoppers.
+              </p>
+            </div>
+
+            <form
+              onSubmit={handleCreateCategory}
+              style={{
+                background: '#faf9f4',
+                border: '1px solid var(--c2)',
+                borderRadius: 10,
+                padding: 16,
+                marginBottom: 20,
+              }}
+            >
+              <strong style={{ display: 'block', marginBottom: 12, fontSize: 14 }}>
+                + Add Category
+              </strong>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                  gap: 10,
+                }}
+              >
+                <input
+                  className="form-control"
+                  placeholder="Display Name (e.g. Party Wear)"
+                  required
+                  value={newCatLabel}
+                  onChange={(e) => setNewCatLabel(e.target.value)}
+                />
+                <input
+                  className="form-control"
+                  placeholder="Slug (optional, e.g. party-wear)"
+                  value={newCatSlug}
+                  onChange={(e) => setNewCatSlug(e.target.value)}
+                />
+                <select
+                  className="form-select"
+                  value={newCatTheme}
+                  onChange={(e) => setNewCatTheme(e.target.value as CategoryTheme)}
+                >
+                  {CATEGORY_THEMES.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  className="form-control"
+                  placeholder="Sort Order"
+                  value={newCatOrder}
+                  onChange={(e) => setNewCatOrder(e.target.value)}
+                />
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                  marginTop: 12,
+                }}
+              >
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={newCatOnHome}
+                    onChange={(e) => setNewCatOnHome(e.target.checked)}
+                  />
+                  Show section on Home Page
+                </label>
+                <button type="submit" className="hz-btn" disabled={savingCatSlug === '__NEW__'}>
+                  {savingCatSlug === '__NEW__' ? 'Adding…' : 'Add Category'}
+                </button>
+              </div>
+            </form>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {adminCategories.map((c) => {
+                const draft = catDrafts[c.slug] || c;
+                const otherCats = adminCategories.filter((x) => x.slug !== c.slug);
+                const count = categoryProductCounts[c.slug] || 0;
+                return (
+                  <div
+                    key={c.slug}
+                    style={{
+                      border: '1px solid var(--c2)',
+                      borderRadius: 10,
+                      padding: 14,
+                      background: draft.hidden ? '#f8f5f0' : '#fff',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                        gap: 10,
+                        alignItems: 'center',
+                      }}
+                    >
+                      <div>
+                        <small className="muted" style={{ display: 'block', fontSize: 11 }}>
+                          Slug: <code>{c.slug}</code> · {count} items
+                        </small>
+                        <input
+                          className="form-control"
+                          value={draft.label}
+                          onChange={(e) =>
+                            setCatDrafts((prev) => ({
+                              ...prev,
+                              [c.slug]: { ...draft, label: e.target.value },
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <div>
+                        <small className="muted" style={{ display: 'block', fontSize: 11 }}>
+                          Section Theme
+                        </small>
+                        <select
+                          className="form-select"
+                          value={draft.colorTheme}
+                          onChange={(e) =>
+                            setCatDrafts((prev) => ({
+                              ...prev,
+                              [c.slug]: { ...draft, colorTheme: e.target.value as CategoryTheme },
+                            }))
+                          }
+                        >
+                          {CATEGORY_THEMES.map((t) => (
+                            <option key={t.value} value={t.value}>
+                              {t.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <small className="muted" style={{ display: 'block', fontSize: 11 }}>
+                          Sort Order
+                        </small>
+                        <input
+                          type="number"
+                          className="form-control"
+                          value={draft.sortOrder ?? 0}
+                          onChange={(e) =>
+                            setCatDrafts((prev) => ({
+                              ...prev,
+                              [c.slug]: { ...draft, sortOrder: Number(e.target.value) },
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, fontSize: 12.5 }}>
+                          <input
+                            type="checkbox"
+                            checked={draft.showOnHome !== false}
+                            onChange={(e) =>
+                              setCatDrafts((prev) => ({
+                                ...prev,
+                                [c.slug]: { ...draft, showOnHome: e.target.checked },
+                              }))
+                            }
+                          />
+                          Show on Home
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, fontSize: 12.5 }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(draft.hidden)}
+                            onChange={(e) =>
+                              setCatDrafts((prev) => ({
+                                ...prev,
+                                [c.slug]: { ...draft, hidden: e.target.checked },
+                              }))
+                            }
+                          />
+                          Hidden
+                        </label>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                        marginTop: 12,
+                        paddingTop: 10,
+                        borderTop: '1px solid var(--c2)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="hz-btn"
+                          style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
+                          disabled={savingCatSlug === c.slug}
+                          onClick={() => void handleSaveCategory(c.slug)}
+                        >
+                          {savingCatSlug === c.slug ? 'Saving…' : 'Save Category'}
+                        </button>
+                        <button
+                          type="button"
+                          className="hz-btn hz-btn--secondary"
+                          style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
+                          onClick={() => navigate(`/category/${c.slug}`)}
+                        >
+                          View Page
+                        </button>
+                      </div>
+
+                      {otherCats.length > 0 && (
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {confirmDeleteCatSlug === c.slug ? (
+                            <>
+                              <span style={{ fontSize: 12 }}>Move items to:</span>
+                              <select
+                                className="form-select"
+                                style={{ width: 'auto', height: 34, fontSize: 12 }}
+                                value={catReassignMap[c.slug] || otherCats[0].slug}
+                                onChange={(e) =>
+                                  setCatReassignMap((prev) => ({ ...prev, [c.slug]: e.target.value }))
+                                }
+                              >
+                                {otherCats.map((oc) => (
+                                  <option key={oc.slug} value={oc.slug}>
+                                    {oc.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="hz-btn"
+                                style={{ minHeight: 32, padding: '0 12px', fontSize: 12, background: '#b3261e', color: '#fff' }}
+                                disabled={savingCatSlug === c.slug}
+                                onClick={() => void handleDeleteCategory(c.slug)}
+                              >
+                                Confirm Delete
+                              </button>
+                              <button
+                                type="button"
+                                className="hz-btn hz-btn--secondary"
+                                style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                                onClick={() => setConfirmDeleteCatSlug(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="hz-btn hz-btn--secondary"
+                              style={{ minHeight: 34, padding: '0 12px', fontSize: 12, color: '#b3261e' }}
+                              onClick={() => setConfirmDeleteCatSlug(c.slug)}
+                            >
+                              Delete Category
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* TAB: ORDERS */}
+        {tab === 'orders' && (
+          <div className="acc-card">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 12,
+                marginBottom: 18,
+              }}
+            >
+              <h2 style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>
+                Orders &amp; Payments ({filteredOrders.length})
+              </h2>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <select
+                  className="form-select"
+                  style={{ width: 'auto' }}
+                  value={orderPayFilter}
+                  onChange={(e) => setOrderPayFilter(e.target.value as 'ALL' | 'PAID' | 'PENDING' | 'FAILED')}
+                >
+                  <option value="ALL">All Payments</option>
+                  <option value="PAID">Paid</option>
+                  <option value="PENDING">Pending</option>
+                  <option value="FAILED">Failed</option>
+                </select>
+                <input
+                  type="search"
+                  className="form-control"
+                  style={{ width: 220 }}
+                  placeholder="Order #, name, phone, city…"
+                  value={orderSearch}
+                  onChange={(e) => setOrderSearch(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {filteredOrders.length === 0 ? (
+              <p className="muted">
+                No matching orders found. New customer orders appear here in real time.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {filteredOrders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    style={{
+                      border: '1px solid var(--c2)',
+                      borderRadius: 10,
+                      padding: 16,
+                      background: '#fff',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontSize: 16 }}>Order #{ord.ref}</strong>{' '}
+                        <span className="muted" style={{ fontSize: 13 }}>
+                          · {ord.date}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 700,
+                            padding: '3px 9px',
+                            borderRadius: 6,
+                            border: '1px solid currentColor',
+                            background:
+                              ord.paymentStatus === 'PAID'
+                                ? '#e6f7ee'
+                                : ord.paymentStatus === 'FAILED'
+                                  ? '#fdecea'
+                                  : '#fff8e1',
+                            color:
+                              ord.paymentStatus === 'PAID'
+                                ? '#0a7a42'
+                                : ord.paymentStatus === 'FAILED'
+                                  ? '#b3261e'
+                                  : '#8a5300',
+                          }}
+                        >
+                          {ord.paymentMethod} · {ord.paymentStatus || 'PENDING'}
+                        </span>
+                        <strong style={{ fontSize: 16, fontVariantNumeric: 'tabular-nums' }}>
+                          {formatINR(ord.total)}
+                        </strong>
+                      </div>
+                    </div>
+
+                    <div style={{ fontSize: 13, marginBottom: 10 }}>
+                      <strong>
+                        {ord.address.fname} {ord.address.lname}
+                      </strong>{' '}
+                      {ord.address.number ? `(+91 ${ord.address.number}) — ` : ''}
+                      {[ord.address.flat, ord.address.area, ord.address.city, ord.address.state]
+                        .filter(Boolean)
+                        .join(', ')}
+                      {ord.address.pin ? ` - ${ord.address.pin}` : ''}
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        background: '#faf9f4',
+                        padding: '8px 12px',
+                        borderRadius: 6,
+                        marginBottom: 12,
+                      }}
+                    >
+                      {ord.items.map((it) => (
+                        <div key={it.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0' }}>
+                          <span>
+                            {it.title} ({it.size}
+                            {it.color ? `, ${it.color}` : ''}) × {it.qty}
+                          </span>
+                          <strong style={{ fontVariantNumeric: 'tabular-nums' }}>
+                            {formatINR(it.lineTotal ?? it.price * it.qty)}
+                          </strong>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <label style={{ margin: 0, fontSize: 12, fontWeight: 700 }}>
+                          Fulfillment Status:
+                        </label>
+                        <select
+                          className="form-select"
+                          style={{ height: 36, width: 'auto', fontSize: 13 }}
+                          value={ord.status}
+                          onChange={(e) => void handleUpdateOrderStatus(ord.id, e.target.value)}
+                        >
+                          {ORDER_STATUS_OPTIONS.map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="hz-btn hz-btn--secondary"
+                        style={{ minHeight: 36, padding: '0 14px', fontSize: 12 }}
+                        disabled={syncingOrderId === ord.id}
+                        onClick={() => void handleSyncPayment(ord.id)}
+                      >
+                        {syncingOrderId === ord.id ? 'Checking…' : 'Sync Cashfree Payment'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB: CASHFREE & FACEBOOK PIXEL */}
         {tab === 'cashfree' && (
           <div className="acc-card">
             <div
@@ -990,7 +2810,7 @@ const AdminPageInner: React.FC = () => {
                   Cashfree Payment Gateway
                 </h2>
                 <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-                  Enter your Cashfree Public Key (App ID) and Secret Key to enable instant hosted Cashfree checkout.
+                  Secret keys stay encrypted server-side and are never returned in plaintext to browsers.
                 </p>
               </div>
               {cfSettings.lastVerifyStatus && (
@@ -998,8 +2818,8 @@ const AdminPageInner: React.FC = () => {
                   style={{
                     fontSize: 12,
                     fontWeight: 700,
-                    padding: '5px 12px',
-                    borderRadius: 99,
+                    padding: '4px 10px',
+                    borderRadius: 6,
                     background: cfSettings.lastVerifyStatus.startsWith('Connected') ? '#e6f7ee' : '#fdecea',
                     color: cfSettings.lastVerifyStatus.startsWith('Connected') ? '#0a7a42' : '#b3261e',
                   }}
@@ -1100,11 +2920,8 @@ const AdminPageInner: React.FC = () => {
                   fontSize: 13,
                 }}
               >
-                <strong>Real-Time Sync Active (Only API Key &amp; Secret Key needed):</strong>
-                <p className="muted" style={{ margin: '4px 0 8px', fontSize: 12.5 }}>
-                  For serverless hosting (Netlify), also set <code>CASHFREE_APP_ID</code>, <code>CASHFREE_SECRET_KEY</code>, and <code>CASHFREE_ENV=production</code> in Environment Variables so cold checkout lambdas stay ready. Callback webhook URL:
-                </p>
-                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 }}>
+                <strong>Callback Webhook URL:</strong>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
                   <code
                     style={{
                       background: '#fff',
@@ -1154,12 +2971,12 @@ const AdminPageInner: React.FC = () => {
               </div>
             </form>
 
-            {/* FACEBOOK / META PIXEL CARD INSIDE SETTINGS */}
+            {/* Facebook Pixel Config */}
             <div
               style={{
-                marginTop: 32,
-                paddingTop: 28,
-                borderTop: '2px dashed var(--c2)',
+                marginTop: 30,
+                paddingTop: 26,
+                borderTop: '1px dashed var(--c2)',
               }}
             >
               <div
@@ -1177,17 +2994,17 @@ const AdminPageInner: React.FC = () => {
                     Facebook (Meta) Pixel
                   </h2>
                   <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-                    Add or change your Facebook Pixel ID here — storefront PageView, ViewContent, AddToCart, InitiateCheckout &amp; Purchase events update in real time.
+                    Track PageView, ViewContent, AddToCart, InitiateCheckout, and Purchase events live on the storefront.
                   </p>
                 </div>
                 <span
                   style={{
                     fontSize: 12,
                     fontWeight: 700,
-                    padding: '5px 12px',
-                    borderRadius: 99,
+                    padding: '4px 10px',
+                    borderRadius: 6,
                     background:
-                      pixelSettings.pixelId && pixelSettings.enabled ? '#e6f7ee' : '#fff4e5',
+                      pixelSettings.pixelId && pixelSettings.enabled ? '#e6f7ee' : '#fff8e1',
                     color: pixelSettings.pixelId && pixelSettings.enabled ? '#0a7a42' : '#8a5300',
                   }}
                 >
@@ -1261,157 +3078,15 @@ const AdminPageInner: React.FC = () => {
                   </div>
                 )}
 
-                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                  <button type="submit" className="hz-btn" disabled={pixelSaving}>
-                    {pixelSaving ? 'Saving…' : 'Save Facebook Pixel'}
-                  </button>
-                </div>
+                <button type="submit" className="hz-btn" disabled={pixelSaving}>
+                  {pixelSaving ? 'Saving…' : 'Save Facebook Pixel'}
+                </button>
               </form>
             </div>
           </div>
         )}
 
-        {/* TAB 2: LIVE ORDERS */}
-        {tab === 'orders' && (
-          <div className="acc-card">
-            <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 16 }}>
-              Real-Time Orders &amp; Cashfree Payments
-            </h2>
-            {adminOrders.length === 0 ? (
-              <p className="muted">
-                No orders yet. Orders placed on checkout will appear here live via WebSocket.
-              </p>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                {adminOrders.map((ord) => (
-                  <div
-                    key={ord.id}
-                    style={{
-                      border: '1px solid var(--c2)',
-                      borderRadius: 10,
-                      padding: 16,
-                      background: '#fff',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 10,
-                        marginBottom: 10,
-                      }}
-                    >
-                      <div>
-                        <strong style={{ fontSize: 16 }}>Order #{ord.ref}</strong>{' '}
-                        <span className="muted" style={{ fontSize: 13 }}>
-                          · {ord.date}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 800,
-                            padding: '4px 10px',
-                            borderRadius: 99,
-                            background:
-                              ord.paymentStatus === 'PAID'
-                                ? '#e6f7ee'
-                                : ord.paymentStatus === 'FAILED'
-                                  ? '#fdecea'
-                                  : '#fff4e5',
-                            color:
-                              ord.paymentStatus === 'PAID'
-                                ? '#0a7a42'
-                                : ord.paymentStatus === 'FAILED'
-                                  ? '#b3261e'
-                                  : '#8a5300',
-                          }}
-                        >
-                          {ord.paymentMethod} · {ord.paymentStatus || 'PENDING'}
-                        </span>
-                        <strong style={{ fontSize: 16 }}>{formatINR(ord.total)}</strong>
-                      </div>
-                    </div>
-
-                    <div style={{ fontSize: 13, marginBottom: 10 }}>
-                      <strong>
-                        {ord.address.fname} {ord.address.lname}
-                      </strong>{' '}
-                      {ord.address.number ? `(+91 ${ord.address.number}) — ` : ''}
-                      {[ord.address.flat, ord.address.area, ord.address.city, ord.address.state]
-                        .filter(Boolean)
-                        .join(', ')}
-                      {ord.address.pin ? ` - ${ord.address.pin}` : ''}
-                    </div>
-
-                    <div
-                      style={{
-                        fontSize: 12.5,
-                        background: '#faf9f4',
-                        padding: '8px 12px',
-                        borderRadius: 6,
-                        marginBottom: 12,
-                      }}
-                    >
-                      {ord.items.map((it) => (
-                        <div key={it.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0' }}>
-                          <span>
-                            {it.title} ({it.size}
-                            {it.color ? `, ${it.color}` : ''}) × {it.qty}
-                          </span>
-                          <strong>{formatINR(it.lineTotal ?? it.price * it.qty)}</strong>
-                        </div>
-                      ))}
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <label style={{ margin: 0, fontSize: 12, fontWeight: 700 }}>
-                          Fulfillment Status:
-                        </label>
-                        <select
-                          className="form-select"
-                          style={{ height: 36, width: 'auto', fontSize: 13 }}
-                          value={ord.status}
-                          onChange={(e) => handleUpdateOrderStatus(ord.id, e.target.value)}
-                        >
-                          {ORDER_STATUS_OPTIONS.map((st) => (
-                            <option key={st} value={st}>
-                              {st}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="hz-btn hz-btn--secondary"
-                        style={{ minHeight: 36, padding: '0 14px', fontSize: 12 }}
-                        disabled={syncingOrderId === ord.id}
-                        onClick={() => handleSyncPayment(ord.id)}
-                      >
-                        {syncingOrderId === ord.id ? 'Checking…' : 'Sync Cashfree Payment'}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 3: LIVE CHAT */}
+        {/* TAB: CUSTOMER CHAT */}
         {tab === 'chat' && (
           <div className="acc-card">
             <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 16 }}>
@@ -1419,7 +3094,7 @@ const AdminPageInner: React.FC = () => {
             </h2>
             {chatPhones.length === 0 ? (
               <p className="muted">
-                No customer messages yet. Messages sent via the storefront Chat widget appear here immediately.
+                No customer messages yet. Messages sent from the storefront support widget appear here.
               </p>
             ) : (
               <div
@@ -1510,236 +3185,122 @@ const AdminPageInner: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 4: LIVE PRODUCTS CATALOG */}
-        {tab === 'products' && (
+        {/* TAB: SECURITY & PASSWORD */}
+        {tab === 'security' && (
           <div className="acc-card">
+            <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>
+              Admin Security &amp; Sessions
+            </h2>
+            <p className="muted" style={{ marginBottom: 18, fontSize: 13.5 }}>
+              Admin sessions use HTTP-only cookies, origin + CSRF token verification, and salted password hashing. Database credentials and Cashfree secrets are never sent to the browser.
+            </p>
+
             <div
               style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
                 gap: 12,
-                marginBottom: 18,
+                marginBottom: 22,
+                padding: 14,
+                borderRadius: 10,
+                border: '1px solid var(--c2)',
+                background: '#faf9f4',
+                fontSize: 13,
               }}
             >
               <div>
-                <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
-                  Live Storefront Catalog ({adminProducts.length} products)
-                </h2>
-                <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-                  Changes sync instantly in real time across Home, Category, Product pages &amp; Cashfree Checkout.
-                </p>
+                <small className="muted" style={{ display: 'block' }}>Signed-in Owner</small>
+                <strong>{adminEmail || OWNER_ADMIN_EMAIL}</strong>
               </div>
-              <input
-                type="search"
-                className="form-control"
-                style={{ maxWidth: 280 }}
-                placeholder="Search products or category…"
-                value={prodSearch}
-                onChange={(e) => {
-                  setProdSearch(e.target.value);
-                  setProdLimit(24);
-                }}
-              />
+              <div>
+                <small className="muted" style={{ display: 'block' }}>Auth Session Mode</small>
+                <strong>{adminAuthMode === 'firebase' ? 'Google + HTTP-only Cookie' : 'Password (Argon2id/bcrypt) + Cookie'}</strong>
+              </div>
+              <div>
+                <small className="muted" style={{ display: 'block' }}>CSRF Protection</small>
+                <strong>{adminCsrfToken ? 'Active (X-CSRF-Token)' : 'Bearer Session'}</strong>
+              </div>
+              <div>
+                <small className="muted" style={{ display: 'block' }}>Primary Backend</small>
+                <strong>{isHostingerMysql ? 'Hostinger MySQL' : 'Node Live Store'}</strong>
+              </div>
             </div>
 
-            <form
-              onSubmit={handleAddProduct}
-              style={{
-                background: '#faf9f4',
-                border: '1px solid var(--c2)',
-                borderRadius: 10,
-                padding: 16,
-                marginBottom: 20,
-              }}
-            >
-              <strong style={{ display: 'block', marginBottom: 12, fontSize: 14 }}>
-                + Add New Product Live
-              </strong>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                  gap: 10,
-                }}
-              >
-                <input
-                  className="form-control"
-                  placeholder="Product Title"
-                  required
-                  value={newProdTitle}
-                  onChange={(e) => setNewProdTitle(e.target.value)}
-                />
-                <select
-                  className="form-select"
-                  value={newProdCategory}
-                  onChange={(e) => setNewProdCategory(e.target.value)}
-                >
-                  {COLLECTIONS.map((c) => (
-                    <option key={c.slug} value={c.slug}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  min={1}
-                  className="form-control"
-                  placeholder="Price (₹)"
-                  required
-                  value={newProdPrice}
-                  onChange={(e) => setNewProdPrice(e.target.value)}
-                />
-                <input
-                  type="number"
-                  min={1}
-                  className="form-control"
-                  placeholder="MRP (₹)"
-                  required
-                  value={newProdMrp}
-                  onChange={(e) => setNewProdMrp(e.target.value)}
-                />
-                <input
-                  className="form-control"
-                  placeholder="Image URL (https://... or /assets/...)"
-                  required
-                  value={newProdImage}
-                  onChange={(e) => setNewProdImage(e.target.value)}
-                />
-              </div>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 10,
-                  marginTop: 12,
-                }}
-              >
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+            <form onSubmit={handleUpdateSecurityPassword} style={{ maxWidth: 460 }}>
+              <h3 style={{ fontSize: 16, fontWeight: 800, marginBottom: 12 }}>
+                {adminStatusInfo.passwordLoginEnabled ? 'Change Owner Admin Password' : 'Set Owner Admin Password'}
+              </h3>
+
+              {adminStatusInfo.passwordLoginEnabled && adminAuthMode === 'password' && (
+                <div className="hz-field" style={{ marginBottom: 10 }}>
+                  <label className="form-label" htmlFor="secCur">Current Password</label>
                   <input
-                    type="checkbox"
-                    checked={newProdOnHome}
-                    onChange={(e) => setNewProdOnHome(e.target.checked)}
+                    id="secCur"
+                    type="password"
+                    className="form-control"
+                    required
+                    value={secCurrentPass}
+                    onChange={(e) => setSecCurrentPass(e.target.value)}
                   />
-                  Show on Home Page
-                </label>
-                <button type="submit" className="hz-btn" disabled={savingProdId === '__NEW__'}>
-                  {savingProdId === '__NEW__' ? 'Publishing…' : 'Publish Product Live'}
-                </button>
-              </div>
-            </form>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {filteredAdminProducts.slice(0, prodLimit).map((p) => (
-                <div
-                  key={p.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: 12,
-                    border: '1px solid var(--c2)',
-                    borderRadius: 8,
-                    padding: 10,
-                    background: p.hidden ? '#f8f5f0' : '#fff',
-                    opacity: p.hidden ? 0.65 : 1,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 240, flex: '1 1 300px' }}>
-                    <img
-                      src={toThumbUrl(p.images[0] || '')}
-                      alt={p.title}
-                      width={54}
-                      height={54}
-                      loading="lazy"
-                      decoding="async"
-                      onError={(e) => {
-                        const img = e.currentTarget;
-                        const orig = p.images[0] || '';
-                        if (!img.dataset.fullTried && toThumbUrl(orig) !== orig) {
-                          img.dataset.fullTried = '1';
-                          img.src = orig;
-                          return;
-                        }
-                        if (!img.dataset.webpTried && /\.(jpe?g|png)$/i.test(orig)) {
-                          img.dataset.webpTried = '1';
-                          img.src = orig.replace(/\.(jpe?g|png)$/i, '.webp');
-                        }
-                      }}
-                      style={{
-                        width: 54,
-                        height: 54,
-                        objectFit: 'contain',
-                        borderRadius: 6,
-                        border: '1px solid var(--c2)',
-                        background: '#fff',
-                      }}
-                    />
-                    <div style={{ minWidth: 0 }}>
-                      <strong style={{ display: 'block', fontSize: 13.5, lineHeight: 1.3 }}>
-                        {p.title}
-                      </strong>
-                      <span className="muted" style={{ fontSize: 12 }}>
-                        {p.categoryLabel} · {formatINR(p.price)}{' '}
-                        {p.mrp > p.price ? `(MRP ${formatINR(p.mrp)})` : ''} · {p.images.length} photos
-                      </span>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      disabled={savingProdId === p.id}
-                      onClick={() => handlePatchProduct(p.id, { onHome: !p.onHome })}
-                    >
-                      {p.onHome ? 'Home: ON' : 'Home: OFF'}
-                    </button>
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      disabled={savingProdId === p.id}
-                      onClick={() => handlePatchProduct(p.id, { hidden: !p.hidden })}
-                    >
-                      {p.hidden ? 'Show Product' : 'Hide'}
-                    </button>
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      onClick={() => navigate(`/product/${p.id}`)}
-                    >
-                      View
-                    </button>
-                  </div>
                 </div>
-              ))}
-            </div>
+              )}
 
-            {filteredAdminProducts.length > prodLimit && (
-              <div style={{ textAlign: 'center', marginTop: 16 }}>
+              <div className="hz-field" style={{ marginBottom: 10 }}>
+                <label className="form-label" htmlFor="secNew">New Password (min 8 chars)</label>
+                <input
+                  id="secNew"
+                  type="password"
+                  minLength={8}
+                  className="form-control"
+                  required
+                  value={secNewPass}
+                  onChange={(e) => setSecNewPass(e.target.value)}
+                />
+              </div>
+
+              <div className="hz-field" style={{ marginBottom: 14 }}>
+                <label className="form-label" htmlFor="secConf">Confirm New Password</label>
+                <input
+                  id="secConf"
+                  type="password"
+                  minLength={8}
+                  className="form-control"
+                  required
+                  value={secConfirmPass}
+                  onChange={(e) => setSecConfirmPass(e.target.value)}
+                />
+              </div>
+
+              {secBanner && (
+                <div
+                  className={`kzx-msg ${secBanner.type === 'err' ? 'error' : 'info'}`}
+                  style={{ marginBottom: 14 }}
+                >
+                  {secBanner.text}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button type="submit" className="hz-btn" disabled={secSaving}>
+                  {secSaving ? 'Updating…' : 'Update Password'}
+                </button>
                 <button
                   type="button"
                   className="hz-btn hz-btn--secondary"
-                  onClick={() => setProdLimit((l) => l + 36)}
+                  onClick={() => void handleLogoutAllDevices()}
                 >
-                  Show more ({filteredAdminProducts.length - prodLimit} remaining)
+                  Sign Out All Devices
                 </button>
               </div>
-            )}
+            </form>
           </div>
         )}
 
-        {/* TAB 5: HOSTINGER EXPORT (ZIP + SQL) */}
+        {/* TAB: HOSTINGER EXPORT */}
         {tab === 'hostinger' && (
           <HostingerExportPanel
             adminToken={adminToken}
+            adminCsrfToken={adminCsrfToken}
             defaultCashfreeAppId={cfSettings.appId}
             defaultCashfreeEnv={cfSettings.env}
             defaultHasSecret={cfSettings.hasSecretKey}

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { COLLECTIONS, HERO_BANNERS } from '../data/catalog';
+import { HERO_BANNERS } from '../data/catalog';
 import { useStore } from '../context/StoreContext';
 import { CountdownTimer } from '../components/CountdownTimer';
 import { ProductCard } from '../components/ProductCard';
@@ -95,7 +95,7 @@ const HomeCollectionSection: React.FC<{
 };
 
 export const HomePage: React.FC = () => {
-  const { navigate, products } = useStore();
+  const { navigate, products, categories } = useStore();
   const trackRef = useRef<HTMLDivElement>(null);
   const [slide, setSlide] = useState(0);
 
@@ -124,13 +124,16 @@ export const HomePage: React.FC = () => {
   };
 
   const collectionGroups = useMemo(() => {
-    return COLLECTIONS.map((col) => ({
-      col,
-      items: products
-        .filter((p) => !p.hidden && p.category === col.slug && p.onHome)
-        .sort((a, b) => a.homeOrder - b.homeOrder),
-    }));
-  }, [products]);
+    return categories
+      .filter((col) => !col.hidden && col.showOnHome !== false)
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+      .map((col) => ({
+        col,
+        items: products
+          .filter((p) => !p.hidden && p.category === col.slug && p.onHome)
+          .sort((a, b) => a.homeOrder - b.homeOrder),
+      }));
+  }, [categories, products]);
 
   return (
     <main id="main">

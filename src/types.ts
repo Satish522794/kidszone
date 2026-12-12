@@ -113,12 +113,16 @@ export interface AccountUser {
   email?: string;
 }
 
-export type CollectionSlug = 'shirt-short' | 'boys-sets' | 'hoodie-set' | 'girls-set';
+export type CollectionSlug = string;
+export type CategoryTheme = 'yellow' | 'teal' | 'blush' | 'coral';
 
 export interface CollectionInfo {
   slug: CollectionSlug;
   label: string;
-  colorTheme: 'yellow' | 'teal' | 'blush' | 'coral';
+  colorTheme: CategoryTheme;
+  sortOrder?: number;
+  showOnHome?: boolean;
+  hidden?: boolean;
 }
 
 export interface PublicGatewayConfig {

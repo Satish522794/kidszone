@@ -11,13 +11,14 @@ import {
   AccountUser,
   CartItem,
   CartSummary,
+  CollectionInfo,
   Order,
   Product,
   PublicGatewayConfig,
   SavedAddress,
   SupportChatMessage,
 } from '../types';
-import { PRODUCTS as INITIAL_PRODUCTS } from '../data/catalog';
+import { COLLECTIONS, PRODUCTS as INITIAL_PRODUCTS } from '../data/catalog';
 import {
   syncFacebookPixel,
   trackPixelEvent,
@@ -35,10 +36,20 @@ import {
   subscribePublicStoreSettings,
 } from '../lib/firebase';
 
+export interface AdminStatusInfo {
+  passwordLoginEnabled: boolean;
+  bootstrapAllowed: boolean;
+  backend: string;
+  dbConnected: boolean;
+  dbError?: string | null;
+  ownerEmail: string;
+}
+
 interface StoreContextValue {
   route: string;
   navigate: (to: string) => void;
   products: Product[];
+  categories: CollectionInfo[];
   getProductDetail: (productId: string) => Promise<Product | null>;
   cart: CartSummary;
   addToCart: (product: Product, size: string, qty?: number, color?: string, openDrawer?: boolean) => void;
@@ -72,10 +83,20 @@ interface StoreContextValue {
   subscribeOrderRef: (orderRef: string) => void;
   subscribeChatPhone: (phone: string) => void;
   liveChatReplies: SupportChatMessage[];
+  adminAuthenticated: boolean;
+  adminStatusLoaded: boolean;
+  adminStatusInfo: AdminStatusInfo;
+  adminCsrfToken: string | null;
   adminToken: string | null;
   adminEmail: string | null;
   adminAuthMode: 'firebase' | 'password' | null;
-  setAdminSession: (token: string | null, email: string | null, mode?: 'firebase' | 'password' | null) => void;
+  setAdminSession: (
+    token: string | null,
+    email: string | null,
+    mode?: 'firebase' | 'password' | null,
+    csrfToken?: string | null
+  ) => void;
+  refreshAdminStatus: () => Promise<void>;
   lastAdminEventTick: number;
 }
 
@@ -149,6 +170,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [user, setUser] = useState<AccountUser | null>(() => readStorage<AccountUser | null>('kz_user_v1', null));
   const [orders, setOrders] = useState<Order[]>(() => readStorage<Order[]>('kz_orders_v1', []));
   const [products, setProducts] = useState<Product[]>(() => INITIAL_PRODUCTS.filter((p) => !p.hidden));
+  const [categories, setCategories] = useState<CollectionInfo[]>(() => COLLECTIONS);
 
   const [gatewayConfig, setGatewayConfig] = useState<PublicGatewayConfig>({
     activeGateway: 'cashfree',
@@ -163,26 +185,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [gatewayConfigLoaded, setGatewayConfigLoaded] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [liveChatReplies, setLiveChatReplies] = useState<SupportChatMessage[]>([]);
-  const initialPwAdmin = (() => {
-    try {
-      const raw = sessionStorage.getItem('kz_admin_pw_session_v1');
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as { token?: string; email?: string; exp?: number };
-      if (parsed?.token && parsed?.email && typeof parsed.exp === 'number' && parsed.exp > Date.now()) {
-        return { token: parsed.token, email: parsed.email };
-      }
-      sessionStorage.removeItem('kz_admin_pw_session_v1');
-      return null;
-    } catch {
-      return null;
-    }
-  })();
 
-  const [adminToken, setAdminToken] = useState<string | null>(() => initialPwAdmin?.token || null);
-  const [adminEmail, setAdminEmail] = useState<string | null>(() => initialPwAdmin?.email || null);
-  const [adminAuthMode, setAdminAuthMode] = useState<'firebase' | 'password' | null>(() =>
-    initialPwAdmin ? 'password' : null
-  );
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [adminAuthMode, setAdminAuthMode] = useState<'firebase' | 'password' | null>(null);
+  const [adminCsrfToken, setAdminCsrfToken] = useState<string | null>(null);
+  const [adminAuthenticated, setAdminAuthenticated] = useState<boolean>(false);
+  const [adminStatusLoaded, setAdminStatusLoaded] = useState<boolean>(false);
+  const [adminStatusInfo, setAdminStatusInfo] = useState<AdminStatusInfo>({
+    passwordLoginEnabled: false,
+    bootstrapAllowed: false,
+    backend: 'node',
+    dbConnected: true,
+    dbError: null,
+    ownerEmail: OWNER_ADMIN_EMAIL,
+  });
   const [lastAdminEventTick, setLastAdminEventTick] = useState(0);
 
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
@@ -191,8 +208,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const adminTokenRef = useRef<string | null>(initialPwAdmin?.token || null);
-  const adminAuthModeRef = useRef<'firebase' | 'password' | null>(initialPwAdmin ? 'password' : null);
+  const adminTokenRef = useRef<string | null>(null);
+  const adminAuthModeRef = useRef<'firebase' | 'password' | null>(null);
+  const adminAuthenticatedRef = useRef<boolean>(false);
   const subscribedOrdersRef = useRef<Set<string>>(new Set());
   const subscribedPhonesRef = useRef<Set<string>>(new Set());
   const productDetailCacheRef = useRef<Map<string, Product>>(new Map());
@@ -200,34 +218,89 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const baseProductsRef = useRef<Product[]>(INITIAL_PRODUCTS);
   const firestoreOverridesRef = useRef<FirestoreProductOverride[]>([]);
   const productsSigRef = useRef<string>('');
+  const categoriesSigRef = useRef<string>('');
   const hostingerBackendRef = useRef(false);
 
   const setAdminSession = useCallback(
-    (token: string | null, email: string | null, mode?: 'firebase' | 'password' | null) => {
-      const nextMode: 'firebase' | 'password' | null = token ? mode || 'firebase' : null;
+    (
+      token: string | null,
+      email: string | null,
+      mode?: 'firebase' | 'password' | null,
+      csrfToken?: string | null
+    ) => {
+      const hasSession = Boolean(token || email);
+      const nextMode: 'firebase' | 'password' | null = hasSession ? mode || 'password' : null;
       adminTokenRef.current = token;
       adminAuthModeRef.current = nextMode;
+      adminAuthenticatedRef.current = hasSession;
       setAdminToken(token);
       setAdminEmail(email);
       setAdminAuthMode(nextMode);
-      try {
-        if (token && email && nextMode === 'password') {
-          sessionStorage.setItem(
-            'kz_admin_pw_session_v1',
-            JSON.stringify({ token, email, exp: Date.now() + 11 * 3600 * 1000 })
-          );
-        } else {
-          sessionStorage.removeItem('kz_admin_pw_session_v1');
-        }
-      } catch {
-        // ignore sessionStorage errors
-      }
+      setAdminCsrfToken(hasSession ? csrfToken ?? null : null);
+      setAdminAuthenticated(hasSession);
       if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'auth:admin', token }));
       }
     },
     []
   );
+
+  const refreshAdminStatus = useCallback(async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (adminTokenRef.current && adminAuthModeRef.current === 'firebase') {
+        headers.Authorization = `Bearer ${adminTokenRef.current}`;
+      }
+      const resp = await fetch('/api/admin/status', {
+        credentials: 'include',
+        headers,
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        authenticated?: boolean;
+        adminEmail?: string | null;
+        authMode?: 'firebase' | 'password' | null;
+        csrfToken?: string | null;
+        passwordLoginEnabled?: boolean;
+        bootstrapAllowed?: boolean;
+        backend?: string;
+        dbConnected?: boolean;
+        dbError?: string | null;
+        ownerEmail?: string;
+      };
+      setAdminStatusInfo({
+        passwordLoginEnabled: Boolean(data.passwordLoginEnabled),
+        bootstrapAllowed: Boolean(data.bootstrapAllowed),
+        backend: String(data.backend || 'node'),
+        dbConnected: data.dbConnected !== false,
+        dbError: data.dbError ?? null,
+        ownerEmail: String(data.ownerEmail || OWNER_ADMIN_EMAIL),
+      });
+      if (data.backend === 'hostinger-mysql') {
+        hostingerBackendRef.current = true;
+      }
+      if (data.authenticated && data.adminEmail) {
+        const nextMode = data.authMode || 'password';
+        adminAuthModeRef.current = nextMode;
+        adminAuthenticatedRef.current = true;
+        setAdminAuthenticated(true);
+        setAdminEmail(data.adminEmail);
+        setAdminAuthMode(nextMode);
+        setAdminCsrfToken(data.csrfToken || null);
+      } else if (!adminTokenRef.current) {
+        adminAuthenticatedRef.current = false;
+        adminAuthModeRef.current = null;
+        setAdminAuthenticated(false);
+        setAdminEmail(null);
+        setAdminAuthMode(null);
+        setAdminCsrfToken(null);
+      }
+    } catch {
+      // ignore transient offline errors
+    } finally {
+      setAdminStatusLoaded(true);
+    }
+  }, []);
 
   useEffect(() => {
     const onPop = () => {
@@ -334,12 +407,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setProducts(combined);
   }, []);
 
+  const applyServerCategories = useCallback((incoming: CollectionInfo[]) => {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    const sorted = [...incoming].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    const sig = sorted
+      .map(
+        (c) =>
+          `${c.slug}:${c.label}:${c.colorTheme}:${c.sortOrder ?? 0}:${c.showOnHome !== false ? 1 : 0}:${c.hidden ? 1 : 0}`
+      )
+      .join('|');
+    if (sig === categoriesSigRef.current) return;
+    categoriesSigRef.current = sig;
+    setCategories(sorted);
+  }, []);
+
   const applyServerProducts = useCallback(
-    (incoming: Product[]) => {
+    (incoming: Product[], incomingCategories?: CollectionInfo[]) => {
       baseProductsRef.current = incoming;
+      if (Array.isArray(incomingCategories) && incomingCategories.length > 0) {
+        applyServerCategories(incomingCategories);
+      }
       reconcileProducts();
     },
-    [reconcileProducts]
+    [reconcileProducts, applyServerCategories]
   );
 
   const getProductDetail = useCallback(async (productId: string): Promise<Product | null> => {
@@ -404,17 +494,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setGatewayConfigLoaded(true);
       });
 
-    fetch('/api/products?view=summary')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data && Array.isArray(data.products) && data.products.length > 0) {
-          applyServerProducts(data.products as Product[]);
-        }
-      })
-      .catch(() => {
-        // fallback to bundled summary catalog
-      });
-  }, [applyServerProducts]);
+      fetch('/api/products?view=summary')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && Array.isArray(data.products) && data.products.length > 0) {
+            applyServerProducts(
+              data.products as Product[],
+              Array.isArray(data.categories) ? (data.categories as CollectionInfo[]) : undefined
+            );
+          } else if (data && Array.isArray(data.categories)) {
+            applyServerCategories(data.categories as CollectionInfo[]);
+          }
+        })
+        .catch(() => {
+          // fallback to bundled summary catalog
+        });
+
+      void refreshAdminStatus();
+    }, [applyServerProducts, applyServerCategories, refreshAdminStatus]);
 
   // Firebase Owner Auth + Real-Time Firestore public settings & live product catalog sync
   useEffect(() => {
@@ -424,14 +521,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         authSettled = true;
         try {
           const token = await fbUser.getIdToken();
-          setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL, 'firebase');
+          const ownerEmail = getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL;
+          let csrf: string | null = null;
+          try {
+            const sessResp = await fetch('/api/admin/session', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (sessResp.ok) {
+              const sessData = (await sessResp.json()) as { csrfToken?: string };
+              csrf = sessData.csrfToken || null;
+            }
+          } catch {
+            // fallback to Bearer Firebase token in memory
+          }
+          setAdminSession(token, ownerEmail, 'firebase', csrf);
         } catch {
           // Keep current session if token refresh fails transiently
         }
       } else if (adminAuthModeRef.current === 'password') {
-        // Keep active Hostinger password session intact when Firebase user is absent
+        // Keep active Hostinger/Node password cookie session intact when Firebase user is absent
       } else if (authSettled || !isVerifiedOwnerUser(auth.currentUser)) {
-        if (!adminTokenRef.current || !auth.currentUser) {
+        if (!adminTokenRef.current && !adminAuthenticatedRef.current) {
           setAdminSession(null, null);
         }
       }
@@ -500,7 +612,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (data && Array.isArray(data.products) && data.products.length > 0) {
-            applyServerProducts(data.products as Product[]);
+            applyServerProducts(
+              data.products as Product[],
+              Array.isArray(data.categories) ? (data.categories as CollectionInfo[]) : undefined
+            );
+          } else if (data && Array.isArray(data.categories)) {
+            applyServerCategories(data.categories as CollectionInfo[]);
           }
         })
         .catch(() => {});
@@ -511,7 +628,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       pollTimer = setInterval(syncPublicFromApi, 5000);
 
       fastPollTimer = setInterval(() => {
-        if (adminTokenRef.current) {
+        if (adminAuthenticatedRef.current || adminTokenRef.current) {
           setLastAdminEventTick((t) => t + 1);
         }
         subscribedPhonesRef.current.forEach((phone) => {
@@ -585,8 +702,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             setLastAdminEventTick((t) => t + 1);
           } else if (event === 'admin:cashfree_updated' || event === 'admin:pixel_updated') {
             setLastAdminEventTick((t) => t + 1);
-          } else if (event === 'products:updated' && Array.isArray(data)) {
-            applyServerProducts(data as Product[]);
+          } else if (event === 'products:updated' && data) {
+            if (Array.isArray(data)) {
+              applyServerProducts(data as Product[]);
+            } else if (
+              typeof data === 'object' &&
+              Array.isArray((data as { products?: Product[] }).products)
+            ) {
+              const obj = data as { products: Product[]; categories?: CollectionInfo[] };
+              applyServerProducts(obj.products, obj.categories);
+            }
             setLastAdminEventTick((t) => t + 1);
           } else if (
             (event === 'order:created' ||
@@ -637,7 +762,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (fastPollTimer) clearInterval(fastPollTimer);
       wsRef.current?.close();
     };
-  }, [upsertOrder, applyServerProducts]);
+  }, [upsertOrder, applyServerProducts, applyServerCategories]);
 
   // Persist user cart, wishlist, and orders locally for quick session restore
   useEffect(() => {
@@ -875,6 +1000,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         route,
         navigate,
         products,
+        categories,
         getProductDetail,
         cart,
         addToCart,
@@ -908,10 +1034,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         subscribeOrderRef,
         subscribeChatPhone,
         liveChatReplies,
+        adminAuthenticated,
+        adminStatusLoaded,
+        adminStatusInfo,
+        adminCsrfToken,
         adminToken,
         adminEmail,
         adminAuthMode,
         setAdminSession,
+        refreshAdminStatus,
         lastAdminEventTick,
       }}
     >

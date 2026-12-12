@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { COLLECTIONS, formatINR, toThumbUrl } from '../data/catalog';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { formatINR, toThumbUrl } from '../data/catalog';
 import { useStore } from '../context/StoreContext';
 import { CartOfferBanner } from './CartOfferBanner';
 
@@ -7,6 +7,7 @@ export const Header: React.FC = () => {
   const {
     route,
     navigate,
+    categories,
     cart,
     updateCartQty,
     removeFromCart,
@@ -17,6 +18,14 @@ export const Header: React.FC = () => {
     searchOpen,
     setSearchOpen,
   } = useStore();
+
+  const visibleCategories = useMemo(
+    () =>
+      categories
+        .filter((c) => !c.hidden)
+        .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)),
+    [categories]
+  );
 
   const [scrolled, setScrolled] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -188,7 +197,7 @@ export const Header: React.FC = () => {
               </summary>
               {collectionsOpen && (
                 <div className="hz-nav-collections__menu">
-                  {COLLECTIONS.map((col) => (
+                  {visibleCategories.map((col) => (
                     <a
                       key={col.slug}
                       href={`/category/${col.slug}`}
@@ -330,7 +339,7 @@ export const Header: React.FC = () => {
           >
             Shop all
           </a>
-          {COLLECTIONS.map((col) => (
+          {visibleCategories.map((col) => (
             <a
               key={col.slug}
               href={`/category/${col.slug}`}
