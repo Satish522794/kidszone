@@ -1,4 +1,5 @@
-import { _ as require_react, a as getFirebaseUserEmail, c as savePublicStoreSettings, d as subscribeAdminOrders, f as syncAdminOrderToFirestore, g as toThumbUrl, h as formatINR, i as auth, l as signInOwnerWithGoogle, m as COLLECTIONS, n as require_jsx_runtime, o as getFreshOwnerToken, p as upsertFirestoreProduct, r as OWNER_ADMIN_EMAIL, s as isVerifiedOwnerUser, t as useStore, u as signOutOwner, v as __toESM } from "./index-BEPfzudA.js";
+import { _ as require_react, a as getFirebaseUserEmail, c as savePublicStoreSettings, d as subscribeAdminOrders, f as syncAdminOrderToFirestore, g as toThumbUrl, h as formatINR, i as auth, l as signInOwnerWithGoogle, m as COLLECTIONS, n as require_jsx_runtime, o as getFreshOwnerToken, p as upsertFirestoreProduct, r as OWNER_ADMIN_EMAIL, s as isVerifiedOwnerUser, t as useStore, u as signOutOwner, v as __toESM } from "./index-Dog7_jm9.js";
+import { t as HostingerExportPanel } from "./HostingerExportPanel-ujbM6sQt.js";
 // src/pages/AdminPage.tsx
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_jsx_runtime = require_jsx_runtime();
@@ -170,21 +171,6 @@ var AdminPageInner = () => {
 	const [newProdImage, setNewProdImage] = (0, import_react.useState)("");
 	const [newProdOnHome, setNewProdOnHome] = (0, import_react.useState)(true);
 	const [savingProdId, setSavingProdId] = (0, import_react.useState)(null);
-	const [exportStatus, setExportStatus] = (0, import_react.useState)({
-		zipReady: false,
-		zipSizeBytes: 0,
-		sqlReady: false,
-		sqlSizeBytes: 0,
-		readmeReady: false
-	});
-	const [downloadingExport, setDownloadingExport] = (0, import_react.useState)(null);
-	const [hxUrl, setHxUrl] = (0, import_react.useState)("");
-	const [hxDbName, setHxDbName] = (0, import_react.useState)("");
-	const [hxDbUser, setHxDbUser] = (0, import_react.useState)("");
-	const [hxDbPass, setHxDbPass] = (0, import_react.useState)("");
-	const [hxCfAppId, setHxCfAppId] = (0, import_react.useState)("");
-	const [hxCfSecret, setHxCfSecret] = (0, import_react.useState)("");
-	const [hxPixelId, setHxPixelId] = (0, import_react.useState)("");
 	const adminOrders = (0, import_react.useMemo)(() => {
 		const byRef = /* @__PURE__ */ new Map();
 		for (const o of fsOrders) byRef.set(o.ref, o);
@@ -204,17 +190,16 @@ var AdminPageInner = () => {
 				fetch("/api/admin/pixel", { headers }),
 				fetch("/api/admin/orders", { headers }),
 				fetch("/api/admin/chats", { headers }),
-				fetch("/api/admin/products", { headers }),
-				fetch("/api/admin/export/status", { headers })
+				fetch("/api/admin/products", { headers })
 			]);
 		};
 		try {
-			let [cfRes, pxRes, ordRes, chatRes, prodRes, expRes] = await fetchAll(activeToken);
+			let [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(activeToken);
 			if (cfRes.status === 401 || ordRes.status === 401) {
 				const freshToken = await getFreshOwnerToken(true);
 				if (freshToken) {
 					setAdminSession(freshToken, getFirebaseUserEmail(auth.currentUser) || adminEmail || "kidezonewestyle1@gmail.com");
-					[cfRes, pxRes, ordRes, chatRes, prodRes, expRes] = await fetchAll(freshToken);
+					[cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
 				}
 			}
 			if (cfRes.status === 401 || ordRes.status === 401) {
@@ -261,10 +246,6 @@ var AdminPageInner = () => {
 			if (prodRes.ok) {
 				const prodData = await prodRes.json();
 				if (Array.isArray(prodData.products)) setAdminProducts(prodData.products);
-			}
-			if (expRes.ok) {
-				const expData = await expRes.json();
-				setExportStatus(expData);
 			}
 		} catch {}
 	}, [
@@ -543,72 +524,6 @@ var AdminPageInner = () => {
 			setSavingProdId(null);
 		}
 	};
-	const handleDownloadExport = async (kind, filename) => {
-		if (!adminToken) return;
-		setDownloadingExport(kind);
-		try {
-			const resp = await fetch(`/api/admin/export/${kind}`, { headers: makeAdminHeaders(adminToken) });
-			if (!resp.ok) {
-				const err = await resp.json().catch(() => ({}));
-				showToast(err.error || `Could not download ${filename}`);
-				return;
-			}
-			const blob = await resp.blob();
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement("a");
-			a.href = url;
-			a.download = filename;
-			document.body.appendChild(a);
-			a.click();
-			a.remove();
-			URL.revokeObjectURL(url);
-			showToast(`${filename} downloaded`);
-		} catch {
-			showToast("Download failed");
-		} finally {
-			setDownloadingExport(null);
-		}
-	};
-	const handleBuildReadyZip = async (e) => {
-		e.preventDefault();
-		if (!adminToken) return;
-		setDownloadingExport("custom");
-		try {
-			const resp = await fetch("/api/admin/export/custom-zip", {
-				method: "POST",
-				headers: makeAdminHeaders(adminToken, { "Content-Type": "application/json" }),
-				body: JSON.stringify({
-					appUrl: hxUrl.trim(),
-					dbName: hxDbName.trim(),
-					dbUser: hxDbUser.trim(),
-					dbPass: hxDbPass,
-					cashfreeAppId: hxCfAppId.trim() || cfSettings.appId,
-					cashfreeSecretKey: hxCfSecret.trim(),
-					cashfreeEnv: cfSettings.env,
-					facebookPixelId: hxPixelId.trim() || pixelSettings.pixelId
-				})
-			});
-			if (!resp.ok) {
-				const err = await resp.json().catch(() => ({}));
-				showToast(err.error || "Could not generate ready ZIP");
-				return;
-			}
-			const blob = await resp.blob();
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement("a");
-			a.href = url;
-			a.download = "kidszoon-hostinger-ready.zip";
-			document.body.appendChild(a);
-			a.click();
-			a.remove();
-			URL.revokeObjectURL(url);
-			showToast("Ready-to-drop kidszoon-hostinger-ready.zip downloaded!");
-		} catch {
-			showToast("Failed to build Hostinger ready ZIP");
-		} finally {
-			setDownloadingExport(null);
-		}
-	};
 	const filteredAdminProducts = (0, import_react.useMemo)(() => {
 		const q = prodSearch.trim().toLowerCase();
 		if (!q) return adminProducts;
@@ -671,6 +586,15 @@ var AdminPageInner = () => {
 						disabled: authSubmitting,
 						onClick: handleGoogleSignIn,
 						children: authSubmitting ? "Signing in…" : "Sign in with Google"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: { marginTop: 12 },
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							className: "hz-btn hz-btn--secondary hz-btn--block",
+							onClick: () => navigate("/hostinger"),
+							children: "Download Hostinger ZIP + SQL (Without Login)"
+						})
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						style: {
@@ -751,19 +675,37 @@ var AdminPageInner = () => {
 						flexWrap: "wrap",
 						gap: 12
 					},
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: backendAuthError }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						className: "hz-btn hz-btn--secondary",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [backendAuthError, adminEmail ? ` (${adminEmail})` : ""] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						style: {
-							minHeight: 34,
-							padding: "0 14px",
-							fontSize: 12
+							display: "flex",
+							gap: 8,
+							flexWrap: "wrap"
 						},
-						onClick: async () => {
-							const fresh = await getFreshOwnerToken(true);
-							await loadAdminData(fresh || void 0);
-						},
-						children: "Retry Session"
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							className: "hz-btn hz-btn--secondary",
+							style: {
+								minHeight: 34,
+								padding: "0 14px",
+								fontSize: 12
+							},
+							onClick: async () => {
+								const fresh = await getFreshOwnerToken(true);
+								await loadAdminData(fresh || void 0);
+							},
+							children: "Retry Session"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							className: "hz-btn",
+							style: {
+								minHeight: 34,
+								padding: "0 14px",
+								fontSize: 12
+							},
+							disabled: authSubmitting,
+							onClick: handleGoogleSignIn,
+							children: authSubmitting ? "Signing in…" : "Sign in again"
+						})]
 					})]
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -1853,399 +1795,13 @@ var AdminPageInner = () => {
 						})
 					]
 				}),
-				tab === "hostinger" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "acc-card",
-					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							style: { marginBottom: 18 },
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-								style: {
-									fontSize: 20,
-									fontWeight: 800,
-									marginBottom: 4
-								},
-								children: "Hostinger Full-Stack Export (Frontend + PHP Backend + MySQL)"
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "muted",
-								style: {
-									margin: 0,
-									fontSize: 13.5
-								},
-								children: "Download both files below to run the complete KidsZoon storefront, Cashfree checkout, real-time order updates, live customer chat, Facebook Pixel, and Owner Admin on your Hostinger web hosting."
-							})]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							style: {
-								display: "grid",
-								gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-								gap: 14,
-								marginBottom: 20
-							},
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								style: {
-									border: "1px solid var(--c2)",
-									borderRadius: 10,
-									padding: 16,
-									background: "#faf9f4"
-								},
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										style: {
-											fontSize: 12,
-											fontWeight: 700,
-											opacity: .75
-										},
-										children: "STEP 1 FILE · PUBLIC_HTML"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
-										style: {
-											display: "block",
-											fontSize: 16,
-											margin: "4px 0"
-										},
-										children: "kidszoon-hostinger.zip"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-										className: "muted",
-										style: {
-											fontSize: 12.5,
-											marginBottom: 12
-										},
-										children: [
-											"Compiled storefront + PHP 8 API router (",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "api/index.php" }),
-											") + Apache ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: ".htaccess" }),
-											" rules.",
-											" ",
-											exportStatus.zipReady ? `(${(exportStatus.zipSizeBytes / 1048576).toFixed(2)} MB)` : "(Not built)"
-										]
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										className: "hz-btn",
-										disabled: !exportStatus.zipReady || downloadingExport !== null,
-										onClick: () => handleDownloadExport("zip", "kidszoon-hostinger.zip"),
-										children: downloadingExport === "zip" ? "Downloading…" : "Download Website ZIP"
-									})
-								]
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								style: {
-									border: "1px solid var(--c2)",
-									borderRadius: 10,
-									padding: 16,
-									background: "#faf9f4"
-								},
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										style: {
-											fontSize: 12,
-											fontWeight: 700,
-											opacity: .75
-										},
-										children: "STEP 2 FILE · PHPMYADMIN"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
-										style: {
-											display: "block",
-											fontSize: 16,
-											margin: "4px 0"
-										},
-										children: "kidszoon_database.sql"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-										className: "muted",
-										style: {
-											fontSize: 12.5,
-											marginBottom: 12
-										},
-										children: [
-											"MySQL tables (",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "store_settings" }),
-											", ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "products" }),
-											", ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "orders" }),
-											", ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "chat_messages" }),
-											") + full catalog seeded.",
-											" ",
-											exportStatus.sqlReady ? `(${(exportStatus.sqlSizeBytes / 1024).toFixed(1)} KB)` : "(Not built)"
-										]
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										className: "hz-btn",
-										disabled: !exportStatus.sqlReady || downloadingExport !== null,
-										onClick: () => handleDownloadExport("sql", "kidszoon_database.sql"),
-										children: downloadingExport === "sql" ? "Downloading…" : "Download MySQL SQL"
-									})
-								]
-							})]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
-							onSubmit: handleBuildReadyZip,
-							style: {
-								border: "1px solid var(--c2)",
-								borderRadius: 10,
-								padding: 18,
-								background: "#faf9f4",
-								marginBottom: 20
-							},
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
-									style: {
-										display: "block",
-										fontSize: 16,
-										marginBottom: 4
-									},
-									children: "Zero-Edit Drag & Drop Builder (Recommended)"
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "muted",
-									style: {
-										fontSize: 13,
-										marginBottom: 14
-									},
-									children: [
-										"Enter your Hostinger MySQL details below to download ",
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "kidszoon-hostinger-ready.zip" }),
-										" with ",
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "api/config.php" }),
-										" already configured inside — just drag & drop into Hostinger ",
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "public_html/" }),
-										" and Extract!"
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									style: {
-										display: "grid",
-										gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-										gap: 12,
-										marginBottom: 14
-									},
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxUrl",
-												children: "Hostinger Website URL"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxUrl",
-												type: "url",
-												className: "form-control",
-												placeholder: "https://yourdomain.com",
-												value: hxUrl,
-												onChange: (e) => setHxUrl(e.target.value)
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxDbName",
-												children: "MySQL Database Name *"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxDbName",
-												type: "text",
-												className: "form-control",
-												placeholder: "u123456789_kidszoon",
-												required: true,
-												value: hxDbName,
-												onChange: (e) => setHxDbName(e.target.value)
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxDbUser",
-												children: "MySQL Username *"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxDbUser",
-												type: "text",
-												className: "form-control",
-												placeholder: "u123456789_admin",
-												required: true,
-												value: hxDbUser,
-												onChange: (e) => setHxDbUser(e.target.value)
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxDbPass",
-												children: "MySQL Password *"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxDbPass",
-												type: "password",
-												className: "form-control",
-												placeholder: "Database password",
-												required: true,
-												value: hxDbPass,
-												onChange: (e) => setHxDbPass(e.target.value)
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxCfAppId",
-												children: "Cashfree App ID (Optional)"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxCfAppId",
-												type: "text",
-												className: "form-control",
-												placeholder: cfSettings.appId || "Uses saved Cashfree App ID",
-												value: hxCfAppId,
-												onChange: (e) => setHxCfAppId(e.target.value)
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxCfSecret",
-												children: "Cashfree Secret Key (Optional)"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxCfSecret",
-												type: "password",
-												className: "form-control",
-												placeholder: cfSettings.hasSecretKey ? "Leave blank to use saved Secret" : "cfsk_ma_prod_...",
-												value: hxCfSecret,
-												onChange: (e) => setHxCfSecret(e.target.value)
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "hz-field",
-											style: { margin: 0 },
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-												className: "form-label",
-												htmlFor: "hxPixelId",
-												children: "Facebook Pixel ID (Optional)"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												id: "hxPixelId",
-												type: "text",
-												inputMode: "numeric",
-												className: "form-control",
-												placeholder: pixelSettings.pixelId || "Uses saved Pixel ID",
-												value: hxPixelId,
-												onChange: (e) => setHxPixelId(e.target.value.replace(/[^\d]/g, ""))
-											})]
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-									type: "submit",
-									className: "hz-btn",
-									disabled: !exportStatus.zipReady || downloadingExport !== null,
-									children: downloadingExport === "custom" ? "Building Ready ZIP…" : "Build & Download Ready-to-Drop ZIP"
-								})
-							]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							style: {
-								border: "1px solid var(--c2)",
-								borderRadius: 10,
-								padding: 16,
-								background: "#fff",
-								fontSize: 13.5,
-								lineHeight: 1.65
-							},
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
-									style: {
-										display: "block",
-										fontSize: 15,
-										marginBottom: 8
-									},
-									children: "Hostinger Drag & Drop Steps (5 Minutes)"
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("ol", {
-									style: {
-										margin: 0,
-										paddingLeft: 20
-									},
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Hostinger hPanel → Databases → Management:" }), " Create a new MySQL database, username, and password."] }),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Open phpMyAdmin:" }),
-											" Select your new database → click ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("em", { children: "Import" }),
-											" → upload ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "kidszoon_database.sql" }),
-											" → click ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("em", { children: "Go" }),
-											"."
-										] }),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("strong", { children: [
-												"File Manager → ",
-												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "public_html/" }),
-												":"
-											] }),
-											" Upload ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "kidszoon-hostinger.zip" }),
-											" and extract it directly inside ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "public_html/" }),
-											" (ensure ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: ".htaccess" }),
-											", ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "index.html" }),
-											", and ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "api/" }),
-											" sit at root)."
-										] }),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("strong", { children: [
-												"Configure ",
-												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "public_html/api/config.php" }),
-												":"
-											] }),
-											" Rename ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "api/config.example.php" }),
-											" to ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "api/config.php" }),
-											" and enter your Hostinger MySQL credentials, domain ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "APP_URL" }),
-											", random ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "APP_ENC_KEY" }),
-											", and Cashfree Production keys."
-										] }),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Firebase Auth:" }),
-											" Add your Hostinger domain to Firebase Console → Authentication → Settings → Authorized domains so Google Sign-In for ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: "/admin" }),
-											" works on your custom domain."
-										] })
-									]
-								}),
-								exportStatus.readmeReady && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-									style: { marginTop: 12 },
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										className: "hz-btn hz-btn--secondary",
-										style: {
-											minHeight: 34,
-											padding: "0 14px",
-											fontSize: 12
-										},
-										disabled: downloadingExport !== null,
-										onClick: () => handleDownloadExport("readme", "README_HOSTINGER.txt"),
-										children: downloadingExport === "readme" ? "Downloading…" : "Download Setup Guide (TXT)"
-									})
-								})
-							]
-						})
-					]
+				tab === "hostinger" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HostingerExportPanel, {
+					adminToken,
+					defaultCashfreeAppId: cfSettings.appId,
+					defaultCashfreeEnv: cfSettings.env,
+					defaultHasSecret: cfSettings.hasSecretKey,
+					defaultPixelId: pixelSettings.pixelId,
+					showToast
 				})
 			]
 		})

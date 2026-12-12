@@ -130,9 +130,15 @@ const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
 const RUNTIME_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const ENC_KEY = crypto.createHash('sha256').update(RUNTIME_SECRET).digest();
-const OWNER_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'kidezonewestyle1@gmail.com')
-  .trim()
-  .toLowerCase();
+const DEFAULT_OWNER_EMAIL = 'kidezonewestyle1@gmail.com';
+const ENV_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const OWNER_ADMIN_EMAIL =
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ENV_ADMIN_EMAIL) ? ENV_ADMIN_EMAIL : DEFAULT_OWNER_EMAIL;
+const ALLOWED_OWNER_EMAILS = Array.from(
+  new Set(
+    [DEFAULT_OWNER_EMAIL, ENV_ADMIN_EMAIL].filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))
+  )
+);
 
 const firebaseConfigCandidates = [
   path.resolve(process.cwd(), 'firebase-applet-config.json'),
@@ -143,12 +149,16 @@ const parsedFirebaseConfig = resolvedFirebaseConfigPath
   ? (JSON.parse(fs.readFileSync(resolvedFirebaseConfigPath, 'utf8')) as {
       projectId?: string;
       firestoreDatabaseId?: string;
+      apiKey?: string;
     })
   : {};
 const FIREBASE_PROJECT_ID: string =
   String(parsedFirebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0855458711').trim();
 const FIREBASE_DATABASE_ID: string =
   String(parsedFirebaseConfig.firestoreDatabaseId || 'ai-studio-kidszoon-eee40985-2ee1-41e4-9fe8-2711b78bc450').trim();
+const FIREBASE_WEB_API_KEY: string = String(
+  parsedFirebaseConfig.apiKey || process.env.FIREBASE_WEB_API_KEY || ''
+).trim();
 
 // Load authoritative product catalog from JSON on boot (supports Node & Netlify bundle paths)
 const catalogCandidates = [
@@ -196,6 +206,12 @@ function safeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function isAllowedOwnerEmail(email: string): boolean {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  return ALLOWED_OWNER_EMAILS.some((allowed) => safeEqualString(normalized, allowed));
+}
+
 let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } = {
   certs: {},
   expiresAt: 0,
@@ -220,11 +236,78 @@ async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string
   return certs;
 }
 
-export async function verifyAdminToken(token: string): Promise<{ email: string } | null> {
-  if (!token || !FIREBASE_PROJECT_ID) return null;
+const verifiedAdminTokenCache = new Map<string, { email: string; expiresAt: number }>();
+
+async function verifyTokenViaIdentityToolkit(
+  token: string
+): Promise<{ ok: true; email: string } | { ok: false; reason: string }> {
+  if (!FIREBASE_WEB_API_KEY) {
+    return { ok: false, reason: 'no_web_api_key' };
+  }
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    const data = (await resp.json().catch(() => ({}))) as {
+      error?: { message?: string };
+      users?: Array<{
+        email?: string;
+        emailVerified?: boolean;
+        disabled?: boolean;
+        providerUserInfo?: Array<{ providerId?: string; email?: string }>;
+      }>;
+    };
+    if (!resp.ok || !Array.isArray(data.users) || data.users.length === 0) {
+      const apiMsg = String(data.error?.message || '').toLowerCase();
+      if (apiMsg.includes('expired')) return { ok: false, reason: 'expired' };
+      if (apiMsg.includes('invalid')) return { ok: false, reason: 'invalid_token' };
+      return { ok: false, reason: 'lookup_rejected' };
+    }
+    const user = data.users[0];
+    if (user.disabled) return { ok: false, reason: 'account_disabled' };
+    const providerEmails = (user.providerUserInfo || [])
+      .map((p) => String(p.email || '').trim().toLowerCase())
+      .filter(Boolean);
+    const email = String(user.email || providerEmails[0] || '').trim().toLowerCase();
+    const isGoogle = (user.providerUserInfo || []).some((p) => p.providerId === 'google.com');
+    if (!email || !isAllowedOwnerEmail(email)) {
+      return { ok: false, reason: 'wrong_email' };
+    }
+    if (!user.emailVerified && !isGoogle) {
+      return { ok: false, reason: 'unverified_email' };
+    }
+    return { ok: true, email };
+  } catch {
+    return { ok: false, reason: 'lookup_network_error' };
+  }
+}
+
+export async function verifyAdminTokenWithReason(
+  token: string
+): Promise<{ ok: true; email: string } | { ok: false; reason: string }> {
+  if (!token) return { ok: false, reason: 'missing_token' };
+  if (!FIREBASE_PROJECT_ID) return { ok: false, reason: 'missing_project_id' };
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = verifiedAdminTokenCache.get(tokenHash);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ok: true, email: cached.email };
+  }
+
+  let localFailReason = 'invalid_token';
+  let jwtExpSec = 0;
+
   try {
     const parts = token.split('.');
-    if (parts.length !== 3) return null;
+    if (parts.length !== 3) {
+      return { ok: false, reason: 'malformed_token' };
+    }
     const [headerB64, payloadB64, sigB64] = parts;
     const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
       alg?: string;
@@ -238,46 +321,86 @@ export async function verifyAdminToken(token: string): Promise<{ email: string }
       iat?: number;
       email?: string;
       email_verified?: boolean;
-      firebase?: { sign_in_provider?: string };
+      firebase?: {
+        sign_in_provider?: string;
+        identities?: { email?: string[] };
+      };
     };
 
-    if (header.alg !== 'RS256' || !header.kid) return null;
+    jwtExpSec = typeof payload.exp === 'number' ? payload.exp : 0;
     const nowSec = Math.floor(Date.now() / 1000);
-    if (
-      payload.aud !== FIREBASE_PROJECT_ID ||
-      payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
-      typeof payload.sub !== 'string' ||
-      !payload.sub ||
-      typeof payload.exp !== 'number' ||
-      payload.exp + 120 <= nowSec
-    ) {
-      return null;
+
+    if (header.alg !== 'RS256' || !header.kid) {
+      localFailReason = 'alg_or_kid';
+    } else if (payload.aud !== FIREBASE_PROJECT_ID) {
+      localFailReason = 'wrong_project';
+    } else if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+      localFailReason = 'wrong_issuer';
+    } else if (typeof payload.sub !== 'string' || !payload.sub) {
+      localFailReason = 'missing_sub';
+    } else if (typeof payload.exp !== 'number' || payload.exp + 300 <= nowSec) {
+      localFailReason = 'expired';
+    } else {
+      const identityEmail = Array.isArray(payload.firebase?.identities?.email)
+        ? String(payload.firebase?.identities?.email?.[0] || '')
+        : '';
+      const email = String(payload.email || identityEmail || '').trim().toLowerCase();
+      const isGoogleProvider = payload.firebase?.sign_in_provider === 'google.com';
+
+      if (!email || !isAllowedOwnerEmail(email)) {
+        localFailReason = 'wrong_email';
+      } else if (!payload.email_verified && !isGoogleProvider) {
+        localFailReason = 'unverified_email';
+      } else {
+        let certs = await getGooglePublicCerts(false);
+        let certPem = certs[header.kid];
+        if (!certPem) {
+          certs = await getGooglePublicCerts(true);
+          certPem = certs[header.kid];
+        }
+        if (!certPem) {
+          localFailReason = 'cert_unavailable';
+        } else {
+          const verifier = crypto.createVerify('RSA-SHA256');
+          verifier.update(`${headerB64}.${payloadB64}`);
+          verifier.end();
+          const sigBuf = Buffer.from(sigB64, 'base64url');
+          if (verifier.verify(certPem, sigBuf)) {
+            const ttlMs = Math.min(300_000, Math.max(30_000, (payload.exp - nowSec) * 1000));
+            verifiedAdminTokenCache.set(tokenHash, { email, expiresAt: Date.now() + ttlMs });
+            if (verifiedAdminTokenCache.size > 100) {
+              const firstKey = verifiedAdminTokenCache.keys().next().value;
+              if (firstKey) verifiedAdminTokenCache.delete(firstKey);
+            }
+            return { ok: true, email };
+          }
+          localFailReason = 'invalid_signature';
+        }
+      }
     }
-
-    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
-    const isGoogleProvider = payload.firebase?.sign_in_provider === 'google.com';
-    if ((!payload.email_verified && !isGoogleProvider) || !email || !safeEqualString(email, OWNER_ADMIN_EMAIL)) {
-      return null;
-    }
-
-    let certs = await getGooglePublicCerts(false);
-    let certPem = certs[header.kid];
-    if (!certPem) {
-      certs = await getGooglePublicCerts(true);
-      certPem = certs[header.kid];
-    }
-    if (!certPem) return null;
-
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${headerB64}.${payloadB64}`);
-    verifier.end();
-    const sigBuf = Buffer.from(sigB64, 'base64url');
-    if (!verifier.verify(certPem, sigBuf)) return null;
-
-    return { email };
   } catch {
-    return null;
+    localFailReason = 'malformed_token';
   }
+
+  // Fallback verification directly against Google Identity Toolkit REST API
+  const remoteRes = await verifyTokenViaIdentityToolkit(token);
+  if (remoteRes.ok) {
+    const fallbackExpMs =
+      jwtExpSec > 0
+        ? Math.max(Date.now() + 30_000, Math.min(Date.now() + 300_000, jwtExpSec * 1000))
+        : Date.now() + 180_000;
+    verifiedAdminTokenCache.set(tokenHash, { email: remoteRes.email, expiresAt: fallbackExpMs });
+    return remoteRes;
+  }
+
+  const finalReason = localFailReason !== 'invalid_token' ? localFailReason : remoteRes.reason;
+  console.warn(`[auth] verifyAdminToken rejected (${finalReason} / lookup:${remoteRes.reason})`);
+  return { ok: false, reason: finalReason };
+}
+
+export async function verifyAdminToken(token: string): Promise<{ email: string } | null> {
+  const res = await verifyAdminTokenWithReason(token);
+  return res.ok ? { email: res.email } : null;
 }
 
 interface StoredSmbUpi {
@@ -1219,16 +1342,18 @@ export function createApiApp(): express.Express {
     res: express.Response,
     next: express.NextFunction
   ) {
-    const authHeader = req.headers.authorization || '';
-    const altHeader = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : altHeader;
+    const authHeader = req.get('authorization') || '';
+    const altHeader = (req.get('x-admin-token') || '').trim();
+    const token = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : altHeader;
     if (!token) {
       res.status(401).json({ error: 'Unauthorized: missing token' });
       return;
     }
-    const verified = await verifyAdminToken(token);
-    if (!verified) {
-      res.status(401).json({ error: 'Unauthorized: owner sign-in required' });
+    const verified = await verifyAdminTokenWithReason(token);
+    if (!verified.ok) {
+      res.status(401).json({ error: `Unauthorized: owner sign-in required (${verified.reason})` });
       return;
     }
     (req as express.Request & { adminEmail?: string }).adminEmail = verified.email;
@@ -2189,29 +2314,191 @@ export function createApiApp(): express.Express {
     return resolved;
   }
 
-  app.get('/api/admin/export/status', requireAdmin, (_req, res) => {
+  function signExportTicket(scope: string, ttlSeconds = 1800): string {
+    const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const payload = `${scope}:${exp}`;
+    const sig = crypto.createHmac('sha256', ENC_KEY).update(payload).digest('base64url');
+    return Buffer.from(`${payload}:${sig}`, 'utf8').toString('base64url');
+  }
+
+  function verifyExportTicket(ticket: string, expectedScope: string): boolean {
+    if (!ticket || !expectedScope) return false;
+    try {
+      const raw = Buffer.from(ticket, 'base64url').toString('utf8');
+      const lastColon = raw.lastIndexOf(':');
+      if (lastColon <= 0) return false;
+      const payload = raw.slice(0, lastColon);
+      const sig = raw.slice(lastColon + 1);
+      const secondLastColon = payload.lastIndexOf(':');
+      if (secondLastColon <= 0) return false;
+      const scope = payload.slice(0, secondLastColon);
+      const exp = Number(payload.slice(secondLastColon + 1));
+      if (scope !== expectedScope || !Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
+        return false;
+      }
+      const expectedSig = crypto.createHmac('sha256', ENC_KEY).update(payload).digest('base64url');
+      return safeEqualString(sig, expectedSig);
+    } catch {
+      return false;
+    }
+  }
+
+  function exportFilesExist(): boolean {
+    const zipPath = resolveExportFile(ALLOWED_EXPORT_FILES.zip);
+    const sqlPath = resolveExportFile(ALLOWED_EXPORT_FILES.sql);
+    const readmePath = resolveExportFile(ALLOWED_EXPORT_FILES.readme);
+    return Boolean(
+      zipPath &&
+        fs.existsSync(zipPath) &&
+        sqlPath &&
+        fs.existsSync(sqlPath) &&
+        readmePath &&
+        fs.existsSync(readmePath)
+    );
+  }
+
+  let exportBuildInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
+
+  async function ensureHostingerExportBuilt(forceRebuild = false): Promise<{ ok: boolean; error?: string }> {
+    if (!forceRebuild && exportFilesExist()) {
+      return { ok: true };
+    }
+    if (exportBuildInFlight) {
+      return exportBuildInFlight;
+    }
+
+    exportBuildInFlight = (async () => {
+      try {
+        const distIndex = path.resolve(process.cwd(), 'dist', 'index.html');
+        if (!fs.existsSync(distIndex)) {
+          const viteBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'vite');
+          if (fs.existsSync(viteBin)) {
+            execFileSync(viteBin, ['build'], { cwd: process.cwd(), stdio: 'pipe', timeout: 120000 });
+          } else {
+            execFileSync('npm', ['run', 'build'], { cwd: process.cwd(), stdio: 'pipe', timeout: 120000 });
+          }
+        }
+        const buildScript = path.resolve(process.cwd(), 'scripts', 'build-hostinger-export.mjs');
+        if (!fs.existsSync(buildScript)) {
+          return { ok: false, error: 'Hostinger export builder script not found on server.' };
+        }
+        execFileSync(process.execPath, [buildScript], {
+          cwd: process.cwd(),
+          stdio: 'pipe',
+          timeout: 120000,
+        });
+        if (!exportFilesExist()) {
+          return { ok: false, error: 'Export files were not produced after build.' };
+        }
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to build Hostinger export package.',
+        };
+      } finally {
+        exportBuildInFlight = null;
+      }
+    })();
+
+    return exportBuildInFlight;
+  }
+
+  function buildExportStatusPayload() {
     const zipPath = resolveExportFile(ALLOWED_EXPORT_FILES.zip);
     const sqlPath = resolveExportFile(ALLOWED_EXPORT_FILES.sql);
     const readmePath = resolveExportFile(ALLOWED_EXPORT_FILES.readme);
     const zipStat = zipPath && fs.existsSync(zipPath) ? fs.statSync(zipPath) : null;
     const sqlStat = sqlPath && fs.existsSync(sqlPath) ? fs.statSync(sqlPath) : null;
     const readmeStat = readmePath && fs.existsSync(readmePath) ? fs.statSync(readmePath) : null;
-    res.json({
+    return {
       zipReady: Boolean(zipStat),
       zipSizeBytes: zipStat ? zipStat.size : 0,
       sqlReady: Boolean(sqlStat),
       sqlSizeBytes: sqlStat ? sqlStat.size : 0,
       readmeReady: Boolean(readmeStat),
       readmeSizeBytes: readmeStat ? readmeStat.size : 0,
-    });
+      downloadUrls: {
+        zip: zipStat ? `/api/admin/export/zip?dl=${encodeURIComponent(signExportTicket('zip'))}` : '',
+        sql: sqlStat ? `/api/admin/export/sql?dl=${encodeURIComponent(signExportTicket('sql'))}` : '',
+        readme: readmeStat
+          ? `/api/admin/export/readme?dl=${encodeURIComponent(signExportTicket('readme'))}`
+          : '',
+      },
+    };
+  }
+
+  app.get('/api/admin/export/status', async (_req, res) => {
+    if (!exportFilesExist()) {
+      await ensureHostingerExportBuilt(false);
+    }
+    res.json(buildExportStatusPayload());
   });
 
-  app.get('/api/admin/export/:kind', requireAdmin, (req, res) => {
+  app.post('/api/admin/export/build', async (_req, res) => {
+    const result = await ensureHostingerExportBuilt(true);
+    if (!result.ok) {
+      res.status(500).json({ error: result.error || 'Could not build Hostinger export.' });
+      return;
+    }
+    res.json({ ok: true, ...buildExportStatusPayload() });
+  });
+
+  interface ReadyZipEntry {
+    filePath: string;
+    tmpRoot: string;
+    expiresAt: number;
+  }
+  const readyZipRegistry = new Map<string, ReadyZipEntry>();
+
+  function cleanupExpiredReadyZips() {
+    const now = Date.now();
+    for (const [id, entry] of readyZipRegistry.entries()) {
+      if (entry.expiresAt <= now) {
+        readyZipRegistry.delete(id);
+        try {
+          fs.rmSync(entry.tmpRoot, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  app.get('/api/admin/export/ready/:id', (req, res) => {
+    cleanupExpiredReadyZips();
+    const id = String(req.params.id || '').trim();
+    const ticket = typeof req.query.dl === 'string' ? req.query.dl.trim() : '';
+    if (!id || !/^[a-f0-9]{24}$/.test(id) || !verifyExportTicket(ticket, `ready:${id}`)) {
+      res.status(401).json({ error: 'Invalid or expired download link. Click Build & Download again.' });
+      return;
+    }
+
+    const entry = readyZipRegistry.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'Ready ZIP expired. Click Build & Download again.' });
+      return;
+    }
+
+    const stat = fs.statSync(entry.filePath);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', 'attachment; filename="kidszoon-hostinger-ready.zip"');
+    res.sendFile(entry.filePath);
+  });
+
+  app.get('/api/admin/export/:kind', async (req, res) => {
     const kind = String(req.params.kind || '').toLowerCase();
     if (kind !== 'zip' && kind !== 'sql' && kind !== 'readme') {
       res.status(404).json({ error: 'Invalid export type' });
       return;
     }
+
+    if (!exportFilesExist()) {
+      await ensureHostingerExportBuilt(false);
+    }
+
     const filename = ALLOWED_EXPORT_FILES[kind];
     const resolved = resolveExportFile(filename);
     if (!resolved || !fs.existsSync(resolved)) {
@@ -2228,12 +2515,22 @@ export function createApiApp(): express.Express {
     return "'" + clean.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
   }
 
-  app.post('/api/admin/export/custom-zip', requireAdmin, (req, res) => {
+  app.post('/api/admin/export/custom-zip', async (req, res) => {
     const publicHtmlDir = path.resolve(HOSTINGER_EXPORT_DIR, 'public_html');
     if (!fs.existsSync(publicHtmlDir)) {
-      res.status(404).json({ error: 'Hostinger base package is not built yet.' });
-      return;
+      const buildRes = await ensureHostingerExportBuilt(false);
+      if (!buildRes.ok || !fs.existsSync(publicHtmlDir)) {
+        res.status(404).json({ error: buildRes.error || 'Hostinger base package is not built yet.' });
+        return;
+      }
     }
+
+    const authHeader = req.get('authorization') || '';
+    const altHeader = (req.get('x-admin-token') || '').trim();
+    const token = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : altHeader;
+    const isAdmin = token ? Boolean(await verifyAdminToken(token)) : false;
 
     const body = req.body || {};
     const dbHost = typeof body.dbHost === 'string' && body.dbHost.trim() ? body.dbHost.trim() : 'localhost';
@@ -2250,7 +2547,7 @@ export function createApiApp(): express.Express {
     const rawUrl = typeof body.appUrl === 'string' ? body.appUrl.trim().replace(/\/+$/, '') : '';
     const appUrl = rawUrl && /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
 
-    const savedCf = getEffectiveCashfree();
+    const savedCf = isAdmin ? getEffectiveCashfree() : { appId: '', secretKey: '', env: 'production' as const };
     const cfAppId =
       typeof body.cashfreeAppId === 'string' && body.cashfreeAppId.trim()
         ? body.cashfreeAppId.trim()
@@ -2266,7 +2563,7 @@ export function createApiApp(): express.Express {
           ? 'production'
           : savedCf.env;
 
-    const savedPx = getEffectivePixel();
+    const savedPx = isAdmin ? getEffectivePixel() : { pixelId: '' };
     const pixelId = sanitizePixelId(
       typeof body.facebookPixelId === 'string' && body.facebookPixelId.trim()
         ? body.facebookPixelId.trim()
@@ -2334,6 +2631,25 @@ export function createApiApp(): express.Express {
 
       execFileSync('python3', ['-c', pyZipper, tmpStage, tmpZip]);
       const stat = fs.statSync(tmpZip);
+
+      if (req.query.mode === 'ticket' || body.mode === 'ticket') {
+        cleanupExpiredReadyZips();
+        const readyId = crypto.randomBytes(12).toString('hex');
+        readyZipRegistry.set(readyId, {
+          filePath: tmpZip,
+          tmpRoot,
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        });
+        const ticket = signExportTicket(`ready:${readyId}`, 900);
+        res.json({
+          ok: true,
+          filename: 'kidszoon-hostinger-ready.zip',
+          sizeBytes: stat.size,
+          downloadUrl: `/api/admin/export/ready/${readyId}?dl=${encodeURIComponent(ticket)}`,
+        });
+        return;
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Length', String(stat.size));

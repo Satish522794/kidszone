@@ -15,6 +15,7 @@ import {
   syncAdminOrderToFirestore,
   upsertFirestoreProduct,
 } from '../lib/firebase';
+import { HostingerExportPanel } from '../components/HostingerExportPanel';
 import {
   AdminCashfreeSettings,
   AdminPixelSettings,
@@ -32,14 +33,6 @@ function makeAdminHeaders(token: string, extra?: Record<string, string>): Record
 }
 
 type AdminTab = 'cashfree' | 'orders' | 'products' | 'chat' | 'hostinger';
-
-interface HostingerExportStatus {
-  zipReady: boolean;
-  zipSizeBytes: number;
-  sqlReady: boolean;
-  sqlSizeBytes: number;
-  readmeReady: boolean;
-}
 
 const ORDER_STATUS_OPTIONS = [
   'Awaiting Cashfree Payment',
@@ -199,21 +192,6 @@ const AdminPageInner: React.FC = () => {
   const [newProdImage, setNewProdImage] = useState('');
   const [newProdOnHome, setNewProdOnHome] = useState(true);
   const [savingProdId, setSavingProdId] = useState<string | null>(null);
-  const [exportStatus, setExportStatus] = useState<HostingerExportStatus>({
-    zipReady: false,
-    zipSizeBytes: 0,
-    sqlReady: false,
-    sqlSizeBytes: 0,
-    readmeReady: false,
-  });
-  const [downloadingExport, setDownloadingExport] = useState<'zip' | 'sql' | 'readme' | 'custom' | null>(null);
-  const [hxUrl, setHxUrl] = useState('');
-  const [hxDbName, setHxDbName] = useState('');
-  const [hxDbUser, setHxDbUser] = useState('');
-  const [hxDbPass, setHxDbPass] = useState('');
-  const [hxCfAppId, setHxCfAppId] = useState('');
-  const [hxCfSecret, setHxCfSecret] = useState('');
-  const [hxPixelId, setHxPixelId] = useState('');
 
   const adminOrders = useMemo(() => {
     const byRef = new Map<string, Order>();
@@ -242,12 +220,11 @@ const AdminPageInner: React.FC = () => {
         fetch('/api/admin/orders', { headers }),
         fetch('/api/admin/chats', { headers }),
         fetch('/api/admin/products', { headers }),
-        fetch('/api/admin/export/status', { headers }),
       ]);
     };
 
     try {
-      let [cfRes, pxRes, ordRes, chatRes, prodRes, expRes] = await fetchAll(activeToken);
+      let [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(activeToken);
 
       if (cfRes.status === 401 || ordRes.status === 401) {
         const freshToken = await getFreshOwnerToken(true);
@@ -256,7 +233,7 @@ const AdminPageInner: React.FC = () => {
             freshToken,
             getFirebaseUserEmail(auth.currentUser) || adminEmail || OWNER_ADMIN_EMAIL
           );
-          [cfRes, pxRes, ordRes, chatRes, prodRes, expRes] = await fetchAll(freshToken);
+          [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
         }
       }
 
@@ -313,10 +290,6 @@ const AdminPageInner: React.FC = () => {
       if (prodRes.ok) {
         const prodData = await prodRes.json();
         if (Array.isArray(prodData.products)) setAdminProducts(prodData.products as Product[]);
-      }
-      if (expRes.ok) {
-        const expData = (await expRes.json()) as HostingerExportStatus;
-        setExportStatus(expData);
       }
     } catch {
       // ignore transient errors
@@ -598,76 +571,6 @@ const AdminPageInner: React.FC = () => {
     }
   };
 
-  const handleDownloadExport = async (kind: 'zip' | 'sql' | 'readme', filename: string) => {
-    if (!adminToken) return;
-    setDownloadingExport(kind);
-    try {
-      const resp = await fetch(`/api/admin/export/${kind}`, {
-        headers: makeAdminHeaders(adminToken),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        showToast(err.error || `Could not download ${filename}`);
-        return;
-      }
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast(`${filename} downloaded`);
-    } catch {
-      showToast('Download failed');
-    } finally {
-      setDownloadingExport(null);
-    }
-  };
-
-  const handleBuildReadyZip = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!adminToken) return;
-    setDownloadingExport('custom');
-    try {
-      const resp = await fetch('/api/admin/export/custom-zip', {
-        method: 'POST',
-        headers: makeAdminHeaders(adminToken, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          appUrl: hxUrl.trim(),
-          dbName: hxDbName.trim(),
-          dbUser: hxDbUser.trim(),
-          dbPass: hxDbPass,
-          cashfreeAppId: hxCfAppId.trim() || cfSettings.appId,
-          cashfreeSecretKey: hxCfSecret.trim(),
-          cashfreeEnv: cfSettings.env,
-          facebookPixelId: hxPixelId.trim() || pixelSettings.pixelId,
-        }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        showToast(err.error || 'Could not generate ready ZIP');
-        return;
-      }
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'kidszoon-hostinger-ready.zip';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast('Ready-to-drop kidszoon-hostinger-ready.zip downloaded!');
-    } catch {
-      showToast('Failed to build Hostinger ready ZIP');
-    } finally {
-      setDownloadingExport(null);
-    }
-  };
-
   const filteredAdminProducts = useMemo(() => {
     const q = prodSearch.trim().toLowerCase();
     if (!q) return adminProducts;
@@ -729,6 +632,16 @@ const AdminPageInner: React.FC = () => {
             >
               {authSubmitting ? 'Signing in…' : 'Sign in with Google'}
             </button>
+
+            <div style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary hz-btn--block"
+                onClick={() => navigate('/hostinger')}
+              >
+                Download Hostinger ZIP + SQL (Without Login)
+              </button>
+            </div>
 
             <div style={{ marginTop: 14, textAlign: 'center' }}>
               <button
@@ -801,18 +714,32 @@ const AdminPageInner: React.FC = () => {
               gap: 12,
             }}
           >
-            <span>{backendAuthError}</span>
-            <button
-              type="button"
-              className="hz-btn hz-btn--secondary"
-              style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
-              onClick={async () => {
-                const fresh = await getFreshOwnerToken(true);
-                await loadAdminData(fresh || undefined);
-              }}
-            >
-              Retry Session
-            </button>
+            <span>
+              {backendAuthError}
+              {adminEmail ? ` (${adminEmail})` : ''}
+            </span>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary"
+                style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
+                onClick={async () => {
+                  const fresh = await getFreshOwnerToken(true);
+                  await loadAdminData(fresh || undefined);
+                }}
+              >
+                Retry Session
+              </button>
+              <button
+                type="button"
+                className="hz-btn"
+                style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
+                disabled={authSubmitting}
+                onClick={handleGoogleSignIn}
+              >
+                {authSubmitting ? 'Signing in…' : 'Sign in again'}
+              </button>
+            </div>
           </div>
         )}
 
@@ -1667,245 +1594,14 @@ const AdminPageInner: React.FC = () => {
 
         {/* TAB 5: HOSTINGER EXPORT (ZIP + SQL) */}
         {tab === 'hostinger' && (
-          <div className="acc-card">
-            <div style={{ marginBottom: 18 }}>
-              <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
-                Hostinger Full-Stack Export (Frontend + PHP Backend + MySQL)
-              </h2>
-              <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-                Download both files below to run the complete KidsZoon storefront, Cashfree checkout, real-time order updates, live customer chat, Facebook Pixel, and Owner Admin on your Hostinger web hosting.
-              </p>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-                gap: 14,
-                marginBottom: 20,
-              }}
-            >
-              <div
-                style={{
-                  border: '1px solid var(--c2)',
-                  borderRadius: 10,
-                  padding: 16,
-                  background: '#faf9f4',
-                }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.75 }}>STEP 1 FILE · PUBLIC_HTML</div>
-                <strong style={{ display: 'block', fontSize: 16, margin: '4px 0' }}>
-                  kidszoon-hostinger.zip
-                </strong>
-                <p className="muted" style={{ fontSize: 12.5, marginBottom: 12 }}>
-                  Compiled storefront + PHP 8 API router (<code>api/index.php</code>) + Apache <code>.htaccess</code> rules.{' '}
-                  {exportStatus.zipReady
-                    ? `(${(exportStatus.zipSizeBytes / (1024 * 1024)).toFixed(2)} MB)`
-                    : '(Not built)'}
-                </p>
-                <button
-                  type="button"
-                  className="hz-btn"
-                  disabled={!exportStatus.zipReady || downloadingExport !== null}
-                  onClick={() => handleDownloadExport('zip', 'kidszoon-hostinger.zip')}
-                >
-                  {downloadingExport === 'zip' ? 'Downloading…' : 'Download Website ZIP'}
-                </button>
-              </div>
-
-              <div
-                style={{
-                  border: '1px solid var(--c2)',
-                  borderRadius: 10,
-                  padding: 16,
-                  background: '#faf9f4',
-                }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.75 }}>STEP 2 FILE · PHPMYADMIN</div>
-                <strong style={{ display: 'block', fontSize: 16, margin: '4px 0' }}>
-                  kidszoon_database.sql
-                </strong>
-                <p className="muted" style={{ fontSize: 12.5, marginBottom: 12 }}>
-                  MySQL tables (<code>store_settings</code>, <code>products</code>, <code>orders</code>, <code>chat_messages</code>) + full catalog seeded.{' '}
-                  {exportStatus.sqlReady
-                    ? `(${(exportStatus.sqlSizeBytes / 1024).toFixed(1)} KB)`
-                    : '(Not built)'}
-                </p>
-                <button
-                  type="button"
-                  className="hz-btn"
-                  disabled={!exportStatus.sqlReady || downloadingExport !== null}
-                  onClick={() => handleDownloadExport('sql', 'kidszoon_database.sql')}
-                >
-                  {downloadingExport === 'sql' ? 'Downloading…' : 'Download MySQL SQL'}
-                </button>
-              </div>
-            </div>
-
-            <form
-              onSubmit={handleBuildReadyZip}
-              style={{
-                border: '1px solid var(--c2)',
-                borderRadius: 10,
-                padding: 18,
-                background: '#faf9f4',
-                marginBottom: 20,
-              }}
-            >
-              <strong style={{ display: 'block', fontSize: 16, marginBottom: 4 }}>
-                Zero-Edit Drag &amp; Drop Builder (Recommended)
-              </strong>
-              <p className="muted" style={{ fontSize: 13, marginBottom: 14 }}>
-                Enter your Hostinger MySQL details below to download <code>kidszoon-hostinger-ready.zip</code> with <code>api/config.php</code> already configured inside — just drag &amp; drop into Hostinger <code>public_html/</code> and Extract!
-              </p>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                  gap: 12,
-                  marginBottom: 14,
-                }}
-              >
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxUrl">Hostinger Website URL</label>
-                  <input
-                    id="hxUrl"
-                    type="url"
-                    className="form-control"
-                    placeholder="https://yourdomain.com"
-                    value={hxUrl}
-                    onChange={(e) => setHxUrl(e.target.value)}
-                  />
-                </div>
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxDbName">MySQL Database Name *</label>
-                  <input
-                    id="hxDbName"
-                    type="text"
-                    className="form-control"
-                    placeholder="u123456789_kidszoon"
-                    required
-                    value={hxDbName}
-                    onChange={(e) => setHxDbName(e.target.value)}
-                  />
-                </div>
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxDbUser">MySQL Username *</label>
-                  <input
-                    id="hxDbUser"
-                    type="text"
-                    className="form-control"
-                    placeholder="u123456789_admin"
-                    required
-                    value={hxDbUser}
-                    onChange={(e) => setHxDbUser(e.target.value)}
-                  />
-                </div>
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxDbPass">MySQL Password *</label>
-                  <input
-                    id="hxDbPass"
-                    type="password"
-                    className="form-control"
-                    placeholder="Database password"
-                    required
-                    value={hxDbPass}
-                    onChange={(e) => setHxDbPass(e.target.value)}
-                  />
-                </div>
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxCfAppId">Cashfree App ID (Optional)</label>
-                  <input
-                    id="hxCfAppId"
-                    type="text"
-                    className="form-control"
-                    placeholder={cfSettings.appId || 'Uses saved Cashfree App ID'}
-                    value={hxCfAppId}
-                    onChange={(e) => setHxCfAppId(e.target.value)}
-                  />
-                </div>
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxCfSecret">Cashfree Secret Key (Optional)</label>
-                  <input
-                    id="hxCfSecret"
-                    type="password"
-                    className="form-control"
-                    placeholder={cfSettings.hasSecretKey ? 'Leave blank to use saved Secret' : 'cfsk_ma_prod_...'}
-                    value={hxCfSecret}
-                    onChange={(e) => setHxCfSecret(e.target.value)}
-                  />
-                </div>
-                <div className="hz-field" style={{ margin: 0 }}>
-                  <label className="form-label" htmlFor="hxPixelId">Facebook Pixel ID (Optional)</label>
-                  <input
-                    id="hxPixelId"
-                    type="text"
-                    inputMode="numeric"
-                    className="form-control"
-                    placeholder={pixelSettings.pixelId || 'Uses saved Pixel ID'}
-                    value={hxPixelId}
-                    onChange={(e) => setHxPixelId(e.target.value.replace(/[^\d]/g, ''))}
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                className="hz-btn"
-                disabled={!exportStatus.zipReady || downloadingExport !== null}
-              >
-                {downloadingExport === 'custom'
-                  ? 'Building Ready ZIP…'
-                  : 'Build & Download Ready-to-Drop ZIP'}
-              </button>
-            </form>
-
-            <div
-              style={{
-                border: '1px solid var(--c2)',
-                borderRadius: 10,
-                padding: 16,
-                background: '#fff',
-                fontSize: 13.5,
-                lineHeight: 1.65,
-              }}
-            >
-              <strong style={{ display: 'block', fontSize: 15, marginBottom: 8 }}>
-                Hostinger Drag &amp; Drop Steps (5 Minutes)
-              </strong>
-              <ol style={{ margin: 0, paddingLeft: 20 }}>
-                <li>
-                  <strong>Hostinger hPanel → Databases → Management:</strong> Create a new MySQL database, username, and password.
-                </li>
-                <li>
-                  <strong>Open phpMyAdmin:</strong> Select your new database → click <em>Import</em> → upload <code>kidszoon_database.sql</code> → click <em>Go</em>.
-                </li>
-                <li>
-                  <strong>File Manager → <code>public_html/</code>:</strong> Upload <code>kidszoon-hostinger.zip</code> and extract it directly inside <code>public_html/</code> (ensure <code>.htaccess</code>, <code>index.html</code>, and <code>api/</code> sit at root).
-                </li>
-                <li>
-                  <strong>Configure <code>public_html/api/config.php</code>:</strong> Rename <code>api/config.example.php</code> to <code>api/config.php</code> and enter your Hostinger MySQL credentials, domain <code>APP_URL</code>, random <code>APP_ENC_KEY</code>, and Cashfree Production keys.
-                </li>
-                <li>
-                  <strong>Firebase Auth:</strong> Add your Hostinger domain to Firebase Console → Authentication → Settings → Authorized domains so Google Sign-In for <code>/admin</code> works on your custom domain.
-                </li>
-              </ol>
-              {exportStatus.readmeReady && (
-                <div style={{ marginTop: 12 }}>
-                  <button
-                    type="button"
-                    className="hz-btn hz-btn--secondary"
-                    style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
-                    disabled={downloadingExport !== null}
-                    onClick={() => handleDownloadExport('readme', 'README_HOSTINGER.txt')}
-                  >
-                    {downloadingExport === 'readme' ? 'Downloading…' : 'Download Setup Guide (TXT)'}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
+          <HostingerExportPanel
+            adminToken={adminToken}
+            defaultCashfreeAppId={cfSettings.appId}
+            defaultCashfreeEnv={cfSettings.env}
+            defaultHasSecret={cfSettings.hasSecretKey}
+            defaultPixelId={pixelSettings.pixelId}
+            showToast={showToast}
+          />
         )}
       </div>
     </main>

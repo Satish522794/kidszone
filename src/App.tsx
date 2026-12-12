@@ -15,6 +15,9 @@ import { HelpPage } from './pages/HelpPage';
 const AdminPage = lazy(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
 );
+const HostingerExportPage = lazy(() =>
+  import('./pages/HostingerExportPage').then((m) => ({ default: m.HostingerExportPage }))
+);
 
 const AppRouter: React.FC = () => {
   const { route, toastMessage } = useStore();
@@ -22,6 +25,7 @@ const AppRouter: React.FC = () => {
   const params = new URLSearchParams(search || '');
   const q = params.get('q') || '';
   const isAdminRoute = pathname === '/admin' || pathname.startsWith('/admin/');
+  const isHostingerRoute = pathname === '/hostinger' || pathname.startsWith('/hostinger/');
 
   const renderPage = () => {
     if (pathname === '/' || pathname === '') {
@@ -64,6 +68,19 @@ const AppRouter: React.FC = () => {
         </Suspense>
       );
     }
+    if (isHostingerRoute) {
+      return (
+        <Suspense
+          fallback={
+            <main id="main" style={{ padding: '72px 16px', textAlign: 'center' }}>
+              <div className="hz-spin" />
+            </main>
+          }
+        >
+          <HostingerExportPage />
+        </Suspense>
+      );
+    }
     if (pathname.startsWith('/help/') || pathname === '/help') {
       const slug = pathname.replace('/help', '').replace(/^\//, '');
       return <HelpPage slug={slug || undefined} />;
@@ -76,7 +93,7 @@ const AppRouter: React.FC = () => {
       <Header />
       {renderPage()}
       <Footer />
-      {!isAdminRoute && <ChatWidget />}
+      {!isAdminRoute && !isHostingerRoute && <ChatWidget />}
       <div
         className={`hz-toast ${toastMessage ? 'show' : ''}`}
         role="status"

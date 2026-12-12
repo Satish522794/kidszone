@@ -1,3 +1,4 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/AdminPage-DFwXVPm5.js","assets/HostingerExportPanel-ujbM6sQt.js","assets/HostingerExportPage-CDZkPLG3.js"])))=>i.map(i=>d[i]);
 // \0rolldown/runtime.js
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -54606,12 +54607,14 @@ var HelpPage = ({ slug }) => {
 	});
 };
 // src/App.tsx
-var AdminPage = (0, import_react.lazy)(() => __vitePreload(() => import("./AdminPage-mgZ49kx5.js").then((m) => ({ default: m.AdminPage })), []));
+var AdminPage = (0, import_react.lazy)(() => __vitePreload(() => import("./AdminPage-DFwXVPm5.js").then((m) => ({ default: m.AdminPage })), __vite__mapDeps([0,1])));
+var HostingerExportPage = (0, import_react.lazy)(() => __vitePreload(() => import("./HostingerExportPage-CDZkPLG3.js").then((m) => ({ default: m.HostingerExportPage })), __vite__mapDeps([2,1])));
 var AppRouter = () => {
 	const { route, toastMessage } = useStore();
 	const [pathname, search] = route.split("?");
 	const q = new URLSearchParams(search || "").get("q") || "";
 	const isAdminRoute = pathname === "/admin" || pathname.startsWith("/admin/");
+	const isHostingerRoute = pathname === "/hostinger" || pathname.startsWith("/hostinger/");
 	const renderPage = () => {
 		if (pathname === "/" || pathname === "") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HomePage, {});
 		if (pathname === "/category") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CategoryPage, { searchQuery: q });
@@ -54644,6 +54647,17 @@ var AppRouter = () => {
 			}),
 			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AdminPage, {})
 		});
+		if (isHostingerRoute) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_react.Suspense, {
+			fallback: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("main", {
+				id: "main",
+				style: {
+					padding: "72px 16px",
+					textAlign: "center"
+				},
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hz-spin" })
+			}),
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HostingerExportPage, {})
+		});
 		if (pathname.startsWith("/help/") || pathname === "/help") {
 			const slug = pathname.replace("/help", "").replace(/^\//, "");
 			return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HelpPage, { slug: slug || void 0 });
@@ -54654,7 +54668,7 @@ var AppRouter = () => {
 		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Header, {}),
 		renderPage(),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Footer, {}),
-		!isAdminRoute && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChatWidget, {}),
+		!isAdminRoute && !isHostingerRoute && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChatWidget, {}),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 			className: `hz-toast ${toastMessage ? "show" : ""}`,
 			role: "status",
