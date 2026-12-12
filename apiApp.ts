@@ -630,10 +630,10 @@ function loadStore(): PersistentStore {
     },
     cashfree: {
       enabled: true,
-      appId: '',
-      encryptedSecretKey: '',
-      env: process.env.CASHFREE_ENV === 'sandbox' ? 'sandbox' : 'production',
-      envExplicit: false,
+      appId: '15638511e1b2936baade3ea9e841583651',
+      encryptedSecretKey: encryptText('cfsk_ma_prod_8added6c0c5abf5c62a63ab5b35e033d_b48f0c34'),
+      env: 'production',
+      envExplicit: true,
       updatedAt: new Date().toISOString(),
     },
     pixel: {

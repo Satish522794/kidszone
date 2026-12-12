@@ -1,0 +1,45 @@
+name: Deploy to Hostinger via FTP or Git
+
+on:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Dependencies & Build
+        run: |
+          npm install
+          npm run build
+
+      - name: Prepare Hostinger Production Bundle
+        run: |
+          mkdir -p hostinger-deploy
+          cp -r dist/* hostinger-deploy/
+          cp server.ts hostinger-deploy/
+          cp package.json hostinger-deploy/
+          cp .htaccess hostinger-deploy/
+          cat << 'EOF' > hostinger-deploy/.env
+          CASHFREE_APP_ID="15638511e1b2936baade3ea9e841583651"
+          CASHFREE_SECRET_KEY="cfsk_ma_prod_8added6c0c5abf5c62a63ab5b35e033d_b48f0c34"
+          CASHFREE_ENV="production"
+          PORT=3000
+          EOF
+
+      - name: Deploy to Hostinger via FTP (if secrets configured)
+        if: env.FTP_SERVER != ''
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          local-dir: hostinger-deploy/
