@@ -42,7 +42,7 @@ function parseHtmlToBlocks(rawHtml: string): DescriptionBlock[] {
 }
 
 export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
-  const { navigate, addToCart, products, getProductDetail, gatewayConfig } = useStore();
+  const { navigate, addToCart, products, getProductDetail, gatewayConfig, siteSettings } = useStore();
 
   const summaryProduct = useMemo(
     () => products.find((p) => p.id === productId) || products[0],
@@ -187,7 +187,13 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
         }));
   const bars = product.bars && product.bars.length === 5 ? product.bars : [83, 10, 5, 1, 1];
 
+  const availableStock =
+    typeof product.stockQty === 'number' ? Math.max(0, product.stockQty) : null;
+  const isSoldOut = product.inStock === false || availableStock === 0;
+  const maxSelectableQty = availableStock !== null ? Math.max(1, Math.min(10, availableStock)) : 10;
+
   const handleAdd = () => {
+    if (isSoldOut) return;
     addToCart(
       { ...product, price: activePrice, mrp: activeMrp, images: activeImages },
       selectedSize,
@@ -198,6 +204,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
   };
 
   const handleBuyNow = () => {
+    if (isSoldOut) return;
     addToCart(
       { ...product, price: activePrice, mrp: activeMrp, images: activeImages },
       selectedSize,
@@ -326,7 +333,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                     🎁
                   </span>
                   <div>
-                    <strong>Buy 3 Get 1 FREE</strong>
+                    <strong>{siteSettings.offerHeadline || 'Buy 3 Get 1 FREE'}</strong>
                     <p>Add any 4 — the lowest-priced one is free</p>
                   </div>
                   <span className="kz-deal-chip">Auto applied</span>
@@ -379,11 +386,23 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
               )}
 
               <div className="hz-opt">
-                <div className="hz-opt__label">Quantity</div>
+                <div className="hz-opt__label">
+                  Quantity
+                  {isSoldOut ? (
+                    <span style={{ color: '#b3261e', fontWeight: 700, marginLeft: 10 }}>
+                      Out of stock
+                    </span>
+                  ) : availableStock !== null && availableStock <= 10 ? (
+                    <span className="muted" style={{ marginLeft: 10 }}>
+                      Only {availableStock} left in stock
+                    </span>
+                  ) : null}
+                </div>
                 <div className="hz-qty">
                   <button
                     type="button"
                     aria-label="Decrease quantity"
+                    disabled={isSoldOut}
                     onClick={() => setQty((q) => Math.max(1, q - 1))}
                   >
                     −
@@ -392,7 +411,8 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                   <button
                     type="button"
                     aria-label="Increase quantity"
-                    onClick={() => setQty((q) => Math.min(10, q + 1))}
+                    disabled={isSoldOut}
+                    onClick={() => setQty((q) => Math.min(maxSelectableQty, q + 1))}
                   >
                     +
                   </button>
@@ -401,12 +421,22 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
 
               <div className="hz-buy" ref={buyBoxRef}>
                 <div className="hz-buy__row">
-                  <button type="button" className="hz-btn hz-btn--secondary" onClick={handleAdd}>
-                    Add to cart
+                  <button
+                    type="button"
+                    className="hz-btn hz-btn--secondary"
+                    disabled={isSoldOut}
+                    onClick={handleAdd}
+                  >
+                    {isSoldOut ? 'Out of stock' : 'Add to cart'}
                   </button>
                 </div>
-                <button type="button" className="hz-btn" onClick={handleBuyNow}>
-                  Buy it now
+                <button
+                  type="button"
+                  className="hz-btn"
+                  disabled={isSoldOut}
+                  onClick={handleBuyNow}
+                >
+                  {isSoldOut ? 'Currently unavailable' : 'Buy it now'}
                 </button>
               </div>
 
@@ -533,11 +563,16 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
 
       {/* Mobile Sticky Buy Bar */}
       <div className={`hz-sticky-buy ${stickyVisible ? 'is-visible' : ''}`}>
-        <button type="button" className="hz-btn hz-btn--secondary" onClick={handleAdd}>
-          Add to cart
+        <button
+          type="button"
+          className="hz-btn hz-btn--secondary"
+          disabled={isSoldOut}
+          onClick={handleAdd}
+        >
+          {isSoldOut ? 'Out of stock' : 'Add to cart'}
         </button>
-        <button type="button" className="hz-btn" onClick={handleBuyNow}>
-          Buy it now
+        <button type="button" className="hz-btn" disabled={isSoldOut} onClick={handleBuyNow}>
+          {isSoldOut ? 'Unavailable' : 'Buy it now'}
         </button>
       </div>
 

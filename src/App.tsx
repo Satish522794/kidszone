@@ -21,7 +21,9 @@ const HostingerExportPage = lazy(() =>
 
 const AppRouter: React.FC = () => {
   const { route, toastMessage } = useStore();
-  const [pathname, search] = route.split('?');
+  const [rawPathname, search] = route.split('?');
+  const trimmedPath = (rawPathname || '/').replace(/\/+$/, '') || '/';
+  const pathname = trimmedPath.toLowerCase();
   const params = new URLSearchParams(search || '');
   const q = params.get('q') || '';
   const isAdminRoute = pathname === '/admin' || pathname.startsWith('/admin/');
@@ -35,11 +37,11 @@ const AppRouter: React.FC = () => {
       return <CategoryPage searchQuery={q} />;
     }
     if (pathname.startsWith('/category/')) {
-      const slug = pathname.replace('/category/', '').split('/')[0];
+      const slug = trimmedPath.slice('/category/'.length).split('/')[0];
       return <CategoryPage slug={slug} searchQuery={q} />;
     }
     if (pathname.startsWith('/product/')) {
-      const productId = pathname.replace('/product/', '').split('/')[0];
+      const productId = trimmedPath.slice('/product/'.length).split('/')[0];
       return <ProductPage productId={productId} />;
     }
     if (pathname === '/cart') {
@@ -52,7 +54,7 @@ const AppRouter: React.FC = () => {
       return <WishlistPage />;
     }
     if (pathname === '/account' || pathname.startsWith('/account/')) {
-      const sub = pathname.replace('/account', '').replace(/^\//, '');
+      const sub = pathname.slice('/account'.length).replace(/^\//, '');
       return <AccountPage subRoute={sub} />;
     }
     if (isAdminRoute) {
@@ -82,7 +84,7 @@ const AppRouter: React.FC = () => {
       );
     }
     if (pathname.startsWith('/help/') || pathname === '/help') {
-      const slug = pathname.replace('/help', '').replace(/^\//, '');
+      const slug = pathname.slice('/help'.length).replace(/^\//, '');
       return <HelpPage slug={slug || undefined} />;
     }
     return <HomePage />;

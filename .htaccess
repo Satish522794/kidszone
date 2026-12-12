@@ -1,22 +1,46 @@
+Options -MultiViews -Indexes
 DirectoryIndex index.html index.php
 
 <IfModule mod_rewrite.c>
   RewriteEngine On
+  RewriteBase /
 
   # Pass Authorization header through Apache/LiteSpeed CGI to PHP
   RewriteCond %{HTTP:Authorization} ^(.*)
   RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
 
-  # Block direct HTTP access to raw source, config, SQL dumps, and build artifacts when deployed via GitHub
-  RewriteRule ^(src|scripts|hostinger-templates|netlify|data|node_modules|\.git|\.github|\.aistudio)(/|$) - [F,L]
+  # Block direct HTTP access to raw source, config, SQL dumps, storage, and build artifacts when deployed via GitHub
+  RewriteRule ^(src|scripts|hostinger-templates|netlify|data|storage|node_modules|\.git|\.github|\.aistudio)(/|$) - [F,L]
   RewriteRule ^(apiApp\.ts|server\.ts|package\.json|bun\.lock|tsconfig\.json|vite\.config\.ts|netlify\.toml|eslint\.config\.mjs|metadata\.json|security_spec\.md|firebase-applet-config\.json|firebase-blueprint\.json|firestore\.rules.*|\.env.*|api/config(\.example)?\.php)$ - [F,L]
   RewriteRule ^hostinger-export/(kidszoon-hostinger\.zip|kidszoon_database\.sql|README_HOSTINGER\.txt|ready) - [F,L]
+  RewriteRule ^hostinger-export/public_html/api/config(\.example)?\.php$ - [F,L]
 
-  # Override Hostinger default.php placeholder and serve compiled storefront
+  # Stop rewrite loop once already rewritten into hostinger-export/public_html
+  RewriteRule ^hostinger-export/public_html/(index\.html|api/index\.php)$ - [L]
+
+  # Route all /api/* traffic directly to PHP REST backend in single pass
+  RewriteCond %{REQUEST_URI} ^/api(/|$)
+  RewriteRule ^api(/.*)?$ hostinger-export/public_html/api/index.php [QSA,L]
+
+  # Serve uploaded product images: static file first, then PHP persistent-storage fallback
+  RewriteCond %{REQUEST_URI} ^/assets/uploads/(.+)$
+  RewriteCond %{DOCUMENT_ROOT}/hostinger-export/public_html/assets/uploads/%1 -f
+  RewriteRule ^assets/uploads/(.+)$ hostinger-export/public_html/assets/uploads/$1 [L]
+
+  RewriteCond %{REQUEST_URI} ^/assets/uploads/(.+)$
+  RewriteRule ^assets/uploads/(.+)$ hostinger-export/public_html/api/index.php [QSA,L]
+
+  # Override Hostinger default.php placeholder and serve homepage directly (no redirect)
   RewriteRule ^$ hostinger-export/public_html/index.html [L]
   RewriteRule ^default\.php$ hostinger-export/public_html/index.html [L]
 
-  # Internally route all frontend, asset, and /api/* traffic to the compiled hostinger-export/public_html folder
+  # Serve existing compiled assets / files under hostinger-export/public_html directly
   RewriteCond %{REQUEST_URI} !^/hostinger-export/public_html/
+  RewriteCond %{DOCUMENT_ROOT}/hostinger-export/public_html/$1 -f [OR]
+  RewriteCond %{DOCUMENT_ROOT}/hostinger-export/public_html/$1 -d
   RewriteRule ^(.*)$ hostinger-export/public_html/$1 [L]
+
+  # Single-pass SPA fallback for /admin, /category/*, /product/*, etc. (never redirects to /)
+  RewriteCond %{REQUEST_URI} !^/hostinger-export/public_html/
+  RewriteRule ^ hostinger-export/public_html/index.html [L]
 </IfModule>

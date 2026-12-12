@@ -1,6 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { COLLECTIONS, KIDS_SIZES, formatINR, toThumbUrl } from '../data/catalog';
-import { useStore } from '../context/StoreContext';
+import { DEFAULT_SITE_SETTINGS, useStore } from '../context/StoreContext';
 import {
   FirestoreAdminOrderSummary,
   OWNER_ADMIN_EMAIL,
@@ -18,15 +18,26 @@ import {
 import { HostingerExportPanel } from '../components/HostingerExportPanel';
 import {
   AdminCashfreeSettings,
+  AdminCustomerSummary,
   AdminPixelSettings,
   CategoryTheme,
   CollectionInfo,
   Order,
   Product,
+  SiteSettings,
   SupportChatMessage,
 } from '../types';
 
-type AdminTab = 'products' | 'categories' | 'orders' | 'cashfree' | 'chat' | 'security' | 'hostinger';
+type AdminTab =
+  | 'products'
+  | 'categories'
+  | 'orders'
+  | 'customers'
+  | 'site'
+  | 'cashfree'
+  | 'chat'
+  | 'security'
+  | 'hostinger';
 
 const ORDER_STATUS_OPTIONS = [
   'Awaiting Cashfree Payment',
@@ -187,12 +198,29 @@ interface ProductEditDraft {
   category: string;
   price: string;
   mrp: string;
+  stockQty: string;
+  inStock: boolean;
+  sku: string;
   sizesText: string;
   description: string;
   images: string[];
   onHome: boolean;
   hidden: boolean;
   loadingDetail?: boolean;
+}
+
+function escapePhpSingleQuote(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function generateRandomHex(bytesLen = 24): string {
+  const bytes = new Uint8Array(bytesLen);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytesLen; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 const AdminPageInner: React.FC = () => {
@@ -370,12 +398,16 @@ const AdminPageInner: React.FC = () => {
   const [adminProducts, setAdminProducts] = useState<Product[]>(liveStoreProducts);
   const [prodSearch, setProdSearch] = useState('');
   const [prodCatFilter, setProdCatFilter] = useState('ALL');
+  const [prodStockFilter, setProdStockFilter] = useState<'ALL' | 'IN_STOCK' | 'LOW_OUT'>('ALL');
   const [prodLimit, setProdLimit] = useState(24);
   const [showCreateProduct, setShowCreateProduct] = useState(false);
   const [newProdTitle, setNewProdTitle] = useState('');
   const [newProdCategory, setNewProdCategory] = useState('shirt-short');
   const [newProdPrice, setNewProdPrice] = useState('599');
   const [newProdMrp, setNewProdMrp] = useState('1499');
+  const [newProdStockQty, setNewProdStockQty] = useState('100');
+  const [newProdInStock, setNewProdInStock] = useState(true);
+  const [newProdSku, setNewProdSku] = useState('');
   const [newProdSizes, setNewProdSizes] = useState(DEFAULT_SIZES_TEXT);
   const [newProdDesc, setNewProdDesc] = useState('');
   const [newProdImages, setNewProdImages] = useState<string[]>([]);
@@ -386,6 +418,25 @@ const AdminPageInner: React.FC = () => {
   const [confirmDeleteProdId, setConfirmDeleteProdId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<ProductEditDraft | null>(null);
   const [editImageUrlInput, setEditImageUrlInput] = useState('');
+  const [quickEdits, setQuickEdits] = useState<
+    Record<string, { price: string; mrp: string; stockQty: string }>
+  >({});
+
+  // Customers state
+  const [adminCustomers, setAdminCustomers] = useState<AdminCustomerSummary[]>([]);
+  const [custSearch, setCustSearch] = useState('');
+  const [expandedCustomerMobile, setExpandedCustomerMobile] = useState<string | null>(null);
+
+  // Website Settings state
+  const [siteSettingsDraft, setSiteSettingsDraft] = useState<SiteSettings>(DEFAULT_SITE_SETTINGS);
+  const [siteSaving, setSiteSaving] = useState(false);
+  const [siteBanner, setSiteBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Local Hostinger config.php generator state (used only when MySQL DB isn't connected yet)
+  const [cfgDbHost, setCfgDbHost] = useState('localhost');
+  const [cfgDbName, setCfgDbName] = useState('');
+  const [cfgDbUser, setCfgDbUser] = useState('');
+  const [cfgDbPass, setCfgDbPass] = useState('');
 
   // Security password change state
   const [secCurrentPass, setSecCurrentPass] = useState('');
@@ -428,13 +479,15 @@ const AdminPageInner: React.FC = () => {
     if (!adminAuthenticated && !adminToken) return;
 
     try {
-      const [cfRes, pxRes, ordRes, chatRes, prodRes, catRes] = await Promise.all([
+      const [cfRes, pxRes, ordRes, chatRes, prodRes, catRes, custRes, siteRes] = await Promise.all([
         adminFetch('/api/admin/cashfree'),
         adminFetch('/api/admin/pixel'),
         adminFetch('/api/admin/orders'),
         adminFetch('/api/admin/chats'),
         adminFetch('/api/admin/products'),
         adminFetch('/api/admin/categories'),
+        adminFetch('/api/admin/customers'),
+        adminFetch('/api/admin/site-settings'),
       ]);
 
       if (cfRes.status === 401 || ordRes.status === 401 || prodRes.status === 401) {
@@ -453,7 +506,9 @@ const AdminPageInner: React.FC = () => {
         return;
       }
 
-      const serverErrRes = [cfRes, pxRes, ordRes, chatRes, prodRes, catRes].find((r) => r.status >= 500);
+      const serverErrRes = [cfRes, pxRes, ordRes, chatRes, prodRes, catRes, custRes, siteRes].find(
+        (r) => r.status >= 500
+      );
       if (serverErrRes) {
         const errPayload = await serverErrRes.json().catch(() => ({} as { error?: string }));
         const errMsg =
@@ -510,6 +565,21 @@ const AdminPageInner: React.FC = () => {
         const catData = await catRes.json();
         if (Array.isArray(catData.categories) && catData.categories.length > 0) {
           syncCatDrafts(catData.categories as CollectionInfo[]);
+        }
+      }
+      if (custRes.ok) {
+        const custData = await custRes.json();
+        if (Array.isArray(custData.customers)) {
+          setAdminCustomers(custData.customers as AdminCustomerSummary[]);
+        }
+      }
+      if (siteRes.ok) {
+        const siteData = await siteRes.json();
+        if (siteData && siteData.siteSettings) {
+          setSiteSettingsDraft({
+            ...DEFAULT_SITE_SETTINGS,
+            ...(siteData.siteSettings as SiteSettings),
+          });
         }
       }
     } catch {
@@ -729,6 +799,7 @@ const AdminPageInner: React.FC = () => {
     }
     setSavingProdId('__NEW__');
     try {
+      const parsedStock = Math.max(0, Math.round(Number(newProdStockQty) || 0));
       const resp = await adminFetch('/api/admin/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -737,6 +808,9 @@ const AdminPageInner: React.FC = () => {
           category: newProdCategory,
           price: Number(newProdPrice),
           mrp: Number(newProdMrp),
+          stockQty: parsedStock,
+          inStock: newProdInStock && parsedStock > 0,
+          sku: newProdSku.trim(),
           sizes: parseSizesText(newProdSizes),
           description: newProdDesc.trim(),
           images: newProdImages,
@@ -751,6 +825,9 @@ const AdminPageInner: React.FC = () => {
           await upsertFirestoreProduct(added).catch(() => {});
         }
         setNewProdTitle('');
+        setNewProdStockQty('100');
+        setNewProdInStock(true);
+        setNewProdSku('');
         setNewProdDesc('');
         setNewProdImages([]);
         setNewProdImageUrlInput('');
@@ -766,12 +843,16 @@ const AdminPageInner: React.FC = () => {
 
   const openEditProduct = async (p: Product) => {
     setEditImageUrlInput('');
+    const currentStock = typeof p.stockQty === 'number' ? p.stockQty : 100;
     setEditDraft({
       id: p.id,
       title: p.title,
       category: p.category,
       price: String(p.price),
       mrp: String(p.mrp || p.price),
+      stockQty: String(currentStock),
+      inStock: p.inStock !== false && currentStock > 0,
+      sku: p.sku || '',
       sizesText: p.sizes?.length ? p.sizes.join(', ') : DEFAULT_SIZES_TEXT,
       description: productDescriptionToText(p),
       images: [...(p.images || [])],
@@ -783,8 +864,12 @@ const AdminPageInner: React.FC = () => {
     if (full) {
       setEditDraft((cur) => {
         if (!cur || cur.id !== p.id) return cur;
+        const fullStock = typeof full.stockQty === 'number' ? full.stockQty : Number(cur.stockQty || 100);
         return {
           ...cur,
+          stockQty: String(fullStock),
+          inStock: full.inStock !== undefined ? Boolean(full.inStock) : cur.inStock,
+          sku: full.sku ?? cur.sku,
           sizesText: full.sizes?.length ? full.sizes.join(', ') : cur.sizesText,
           description: productDescriptionToText(full) || cur.description,
           images: full.images?.length ? [...full.images] : cur.images,
@@ -805,6 +890,7 @@ const AdminPageInner: React.FC = () => {
     }
     setSavingProdId(editDraft.id);
     try {
+      const parsedStock = Math.max(0, Math.round(Number(editDraft.stockQty) || 0));
       const resp = await adminFetch(`/api/admin/products/${encodeURIComponent(editDraft.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -813,6 +899,9 @@ const AdminPageInner: React.FC = () => {
           category: editDraft.category,
           price: Number(editDraft.price),
           mrp: Number(editDraft.mrp),
+          stockQty: parsedStock,
+          inStock: editDraft.inStock && parsedStock > 0,
+          sku: editDraft.sku.trim(),
           sizes: parseSizesText(editDraft.sizesText),
           description: editDraft.description,
           images: editDraft.images,
@@ -849,6 +938,12 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.product) {
         const updated = data.product as Product;
         setAdminProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        setQuickEdits((prev) => {
+          if (!prev[productId]) return prev;
+          const next = { ...prev };
+          delete next[productId];
+          return next;
+        });
         if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(updated.category)) {
           await upsertFirestoreProduct(updated).catch(() => {});
         }
@@ -1215,20 +1310,70 @@ const AdminPageInner: React.FC = () => {
     }
   };
 
+  // Website Settings Save Handler
+  const handleSaveSiteSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSiteSaving(true);
+    setSiteBanner(null);
+    try {
+      const resp = await adminFetch('/api/admin/site-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(siteSettingsDraft),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.siteSettings) {
+        setSiteBanner({ type: 'err', text: data.error || 'Could not save website settings.' });
+        return;
+      }
+      setSiteSettingsDraft({
+        ...DEFAULT_SITE_SETTINGS,
+        ...(data.siteSettings as SiteSettings),
+      });
+      setSiteBanner({
+        type: 'ok',
+        text: 'Website settings saved & synced live across storefront.',
+      });
+      showToast('Website settings updated live');
+    } catch {
+      setSiteBanner({ type: 'err', text: 'Network error saving website settings.' });
+    } finally {
+      setSiteSaving(false);
+    }
+  };
+
   // Filtered Lists
   const filteredAdminProducts = useMemo(() => {
     const q = prodSearch.trim().toLowerCase();
     return adminProducts.filter((p) => {
       if (prodCatFilter !== 'ALL' && p.category !== prodCatFilter) return false;
+      const qty = typeof p.stockQty === 'number' ? p.stockQty : 100;
+      const isAvail = p.inStock !== false && qty > 0;
+      if (prodStockFilter === 'IN_STOCK' && !isAvail) return false;
+      if (prodStockFilter === 'LOW_OUT' && isAvail && qty > 10) return false;
       if (!q) return true;
       return (
         p.title.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
         p.categoryLabel.toLowerCase().includes(q) ||
+        (p.sku || '').toLowerCase().includes(q) ||
         p.id.toLowerCase().includes(q)
       );
     });
-  }, [adminProducts, prodSearch, prodCatFilter]);
+  }, [adminProducts, prodSearch, prodCatFilter, prodStockFilter]);
+
+  const filteredAdminCustomers = useMemo(() => {
+    const q = custSearch.trim().toLowerCase();
+    if (!q) return adminCustomers;
+    return adminCustomers.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        c.email.toLowerCase().includes(q) ||
+        c.city.toLowerCase().includes(q) ||
+        c.state.toLowerCase().includes(q)
+    );
+  }, [adminCustomers, custSearch]);
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -1296,7 +1441,104 @@ const AdminPageInner: React.FC = () => {
               Protected by HTTP-only session cookies, CSRF validation, and salted password hashing for {OWNER_ADMIN_EMAIL}.
             </p>
 
-            {adminStatusInfo.dbError && (
+            {!adminStatusInfo.dbConnected && (
+              <div
+                style={{
+                  background: '#faf9f4',
+                  border: '1px solid var(--c2)',
+                  borderRadius: 10,
+                  padding: 14,
+                  marginBottom: 16,
+                  fontSize: 13,
+                }}
+              >
+                <strong style={{ display: 'block', marginBottom: 6, color: '#b3261e' }}>
+                  Hostinger MySQL Not Connected Yet
+                </strong>
+                <p className="muted" style={{ margin: '0 0 10px', fontSize: 12.5 }}>
+                  {adminStatusInfo.dbError ||
+                    'Your MySQL details are not set in api/config.php yet. Enter your Hostinger MySQL details below to download ready-made config.php directly from your browser (nothing leaves your computer).'}
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 8 }}>
+                  <input
+                    className="form-control"
+                    placeholder="MySQL DB Name (u123_kidszoon)"
+                    value={cfgDbName}
+                    onChange={(e) => setCfgDbName(e.target.value)}
+                  />
+                  <input
+                    className="form-control"
+                    placeholder="MySQL User (u123_admin)"
+                    value={cfgDbUser}
+                    onChange={(e) => setCfgDbUser(e.target.value)}
+                  />
+                  <input
+                    type="password"
+                    className="form-control"
+                    placeholder="MySQL Password"
+                    value={cfgDbPass}
+                    onChange={(e) => setCfgDbPass(e.target.value)}
+                  />
+                  <input
+                    className="form-control"
+                    placeholder="Host (localhost)"
+                    value={cfgDbHost}
+                    onChange={(e) => setCfgDbHost(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="hz-btn"
+                    style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
+                    onClick={() => {
+                      if (!cfgDbName.trim() || !cfgDbUser.trim()) {
+                        showToast('Enter MySQL DB Name and Username first');
+                        return;
+                      }
+                      const phpContent = [
+                        '<?php',
+                        'return [',
+                        `    'DB_HOST' => '${escapePhpSingleQuote(cfgDbHost.trim() || 'localhost')}',`,
+                        `    'DB_PORT' => '3306',`,
+                        `    'DB_NAME' => '${escapePhpSingleQuote(cfgDbName.trim())}',`,
+                        `    'DB_USER' => '${escapePhpSingleQuote(cfgDbUser.trim())}',`,
+                        `    'DB_PASS' => '${escapePhpSingleQuote(cfgDbPass)}',`,
+                        `    'ALLOWED_ORIGIN' => '',`,
+                        `    'KZ_SESSION_SECRET' => '${generateRandomHex(24)}',`,
+                        `    'KZ_OWNER_EMAIL' => '${escapePhpSingleQuote(OWNER_ADMIN_EMAIL)}',`,
+                        `    'CASHFREE_ENV' => 'production',`,
+                        `    'CASHFREE_APP_ID' => '',`,
+                        `    'CASHFREE_SECRET_KEY' => '',`,
+                        `    'FB_PIXEL_ID' => '',`,
+                        '];',
+                        '',
+                      ].join('\n');
+                      const blob = new Blob([phpContent], { type: 'application/x-php' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = 'config.php';
+                      a.click();
+                      setTimeout(() => URL.revokeObjectURL(url), 1000);
+                      showToast('Downloaded config.php — upload to public_html/api/config.php');
+                    }}
+                  >
+                    Download config.php
+                  </button>
+                  <button
+                    type="button"
+                    className="hz-btn hz-btn--secondary"
+                    style={{ minHeight: 34, padding: '0 14px', fontSize: 12 }}
+                    onClick={() => void refreshAdminStatus()}
+                  >
+                    Re-check Database
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {adminStatusInfo.dbConnected && adminStatusInfo.dbError && (
               <div className="kzx-msg error" style={{ marginBottom: 14 }}>
                 {adminStatusInfo.dbError}
               </div>
@@ -1598,6 +1840,20 @@ const AdminPageInner: React.FC = () => {
           </button>
           <button
             type="button"
+            className={`hz-pill ${tab === 'customers' ? 'is-active' : ''}`}
+            onClick={() => setTab('customers')}
+          >
+            Customers ({adminCustomers.length})
+          </button>
+          <button
+            type="button"
+            className={`hz-pill ${tab === 'site' ? 'is-active' : ''}`}
+            onClick={() => setTab('site')}
+          >
+            Website Settings
+          </button>
+          <button
+            type="button"
             className={`hz-pill ${tab === 'cashfree' ? 'is-active' : ''}`}
             onClick={() => setTab('cashfree')}
           >
@@ -1650,7 +1906,7 @@ const AdminPageInner: React.FC = () => {
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                 <select
                   className="form-select"
-                  style={{ width: 'auto', minWidth: 160 }}
+                  style={{ width: 'auto', minWidth: 145 }}
                   value={prodCatFilter}
                   onChange={(e) => {
                     setProdCatFilter(e.target.value);
@@ -1664,11 +1920,24 @@ const AdminPageInner: React.FC = () => {
                     </option>
                   ))}
                 </select>
+                <select
+                  className="form-select"
+                  style={{ width: 'auto', minWidth: 135 }}
+                  value={prodStockFilter}
+                  onChange={(e) => {
+                    setProdStockFilter(e.target.value as 'ALL' | 'IN_STOCK' | 'LOW_OUT');
+                    setProdLimit(24);
+                  }}
+                >
+                  <option value="ALL">All Stock</option>
+                  <option value="IN_STOCK">In Stock</option>
+                  <option value="LOW_OUT">Low / Out of Stock</option>
+                </select>
                 <input
                   type="search"
                   className="form-control"
-                  style={{ width: 230 }}
-                  placeholder="Search title or ID…"
+                  style={{ width: 210 }}
+                  placeholder="Search title, SKU, or ID…"
                   value={prodSearch}
                   onChange={(e) => {
                     setProdSearch(e.target.value);
@@ -1754,6 +2023,27 @@ const AdminPageInner: React.FC = () => {
                       required
                       value={newProdMrp}
                       onChange={(e) => setNewProdMrp(e.target.value)}
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPStock">Stock Qty</label>
+                    <input
+                      id="newPStock"
+                      type="number"
+                      min={0}
+                      className="form-control"
+                      value={newProdStockQty}
+                      onChange={(e) => setNewProdStockQty(e.target.value)}
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="newPSku">SKU (optional)</label>
+                    <input
+                      id="newPSku"
+                      className="form-control"
+                      placeholder="e.g. KZ-SHIRT-101"
+                      value={newProdSku}
+                      onChange={(e) => setNewProdSku(e.target.value)}
                     />
                   </div>
                 </div>
@@ -1891,14 +2181,24 @@ const AdminPageInner: React.FC = () => {
                     marginTop: 16,
                   }}
                 >
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
-                    <input
-                      type="checkbox"
-                      checked={newProdOnHome}
-                      onChange={(e) => setNewProdOnHome(e.target.checked)}
-                    />
-                    Show on Home Page
-                  </label>
+                  <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={newProdOnHome}
+                        onChange={(e) => setNewProdOnHome(e.target.checked)}
+                      />
+                      Show on Home Page
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={newProdInStock}
+                        onChange={(e) => setNewProdInStock(e.target.checked)}
+                      />
+                      In Stock
+                    </label>
+                  </div>
                   <button type="submit" className="hz-btn" disabled={savingProdId === '__NEW__'}>
                     {savingProdId === '__NEW__' ? 'Publishing…' : 'Publish Product Live'}
                   </button>
@@ -2007,6 +2307,31 @@ const AdminPageInner: React.FC = () => {
                       value={editDraft.mrp}
                       onChange={(e) =>
                         setEditDraft((prev) => (prev ? { ...prev, mrp: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPStock">Stock Qty</label>
+                    <input
+                      id="editPStock"
+                      type="number"
+                      min={0}
+                      className="form-control"
+                      value={editDraft.stockQty}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, stockQty: e.target.value } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="hz-field" style={{ margin: 0 }}>
+                    <label className="form-label" htmlFor="editPSku">SKU</label>
+                    <input
+                      id="editPSku"
+                      className="form-control"
+                      placeholder="Optional SKU code"
+                      value={editDraft.sku}
+                      onChange={(e) =>
+                        setEditDraft((prev) => (prev ? { ...prev, sku: e.target.value } : prev))
                       }
                     />
                   </div>
@@ -2170,6 +2495,16 @@ const AdminPageInner: React.FC = () => {
                     <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
                       <input
                         type="checkbox"
+                        checked={editDraft.inStock}
+                        onChange={(e) =>
+                          setEditDraft((prev) => (prev ? { ...prev, inStock: e.target.checked } : prev))
+                        }
+                      />
+                      In Stock
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
                         checked={editDraft.hidden}
                         onChange={(e) =>
                           setEditDraft((prev) => (prev ? { ...prev, hidden: e.target.checked } : prev))
@@ -2186,131 +2521,238 @@ const AdminPageInner: React.FC = () => {
             )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {filteredAdminProducts.slice(0, prodLimit).map((p) => (
-                <div
-                  key={p.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: 12,
-                    border: '1px solid var(--c2)',
-                    borderRadius: 8,
-                    padding: 10,
-                    background: p.hidden ? '#f8f5f0' : '#fff',
-                    opacity: p.hidden ? 0.68 : 1,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 240, flex: '1 1 300px' }}>
-                    <img
-                      src={toThumbUrl(p.images[0] || '')}
-                      alt={p.title}
-                      width={54}
-                      height={54}
-                      loading="lazy"
-                      decoding="async"
-                      onError={(e) => {
-                        const img = e.currentTarget;
-                        const orig = p.images[0] || '';
-                        if (!img.dataset.fullTried && toThumbUrl(orig) !== orig) {
-                          img.dataset.fullTried = '1';
-                          img.src = orig;
-                          return;
-                        }
-                        if (!img.dataset.webpTried && /\.(jpe?g|png)$/i.test(orig)) {
-                          img.dataset.webpTried = '1';
-                          img.src = orig.replace(/\.(jpe?g|png)$/i, '.webp');
-                        }
-                      }}
-                      style={{
-                        width: 54,
-                        height: 54,
-                        objectFit: 'contain',
-                        borderRadius: 6,
-                        border: '1px solid var(--c2)',
-                        background: '#fff',
-                      }}
-                    />
-                    <div style={{ minWidth: 0 }}>
-                      <strong style={{ display: 'block', fontSize: 13.5, lineHeight: 1.3 }}>
-                        {p.title}
-                      </strong>
-                      <span className="muted" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
-                        {p.categoryLabel} · {formatINR(p.price)}{' '}
-                        {p.mrp > p.price ? `(MRP ${formatINR(p.mrp)})` : ''} · {p.images.length} photos
-                      </span>
-                    </div>
-                  </div>
+              {filteredAdminProducts.slice(0, prodLimit).map((p) => {
+                const stockNum = typeof p.stockQty === 'number' ? p.stockQty : 100;
+                const isAvail = p.inStock !== false && stockNum > 0;
+                const qe = quickEdits[p.id] || {
+                  price: String(p.price),
+                  mrp: String(p.mrp || p.price),
+                  stockQty: String(stockNum),
+                };
+                const hasQuickChanges =
+                  Number(qe.price) !== p.price ||
+                  Number(qe.mrp) !== (p.mrp || p.price) ||
+                  Number(qe.stockQty) !== stockNum;
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      onClick={() => void openEditProduct(p)}
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      disabled={savingProdId === p.id}
-                      onClick={() => handlePatchProduct(p.id, { onHome: !p.onHome })}
-                    >
-                      {p.onHome ? 'Home: ON' : 'Home: OFF'}
-                    </button>
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      disabled={savingProdId === p.id}
-                      onClick={() => handlePatchProduct(p.id, { hidden: !p.hidden })}
-                    >
-                      {p.hidden ? 'Show' : 'Hide'}
-                    </button>
-                    {confirmDeleteProdId === p.id ? (
-                      <>
+                return (
+                  <div
+                    key={p.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 12,
+                      border: '1px solid var(--c2)',
+                      borderRadius: 8,
+                      padding: 10,
+                      background: p.hidden ? '#f8f5f0' : '#fff',
+                      opacity: p.hidden ? 0.68 : 1,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 230, flex: '1 1 280px' }}>
+                      <img
+                        src={toThumbUrl(p.images[0] || '')}
+                        alt={p.title}
+                        width={54}
+                        height={54}
+                        loading="lazy"
+                        decoding="async"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          const orig = p.images[0] || '';
+                          if (!img.dataset.fullTried && toThumbUrl(orig) !== orig) {
+                            img.dataset.fullTried = '1';
+                            img.src = orig;
+                            return;
+                          }
+                          if (!img.dataset.webpTried && /\.(jpe?g|png)$/i.test(orig)) {
+                            img.dataset.webpTried = '1';
+                            img.src = orig.replace(/\.(jpe?g|png)$/i, '.webp');
+                          }
+                        }}
+                        style={{
+                          width: 54,
+                          height: 54,
+                          objectFit: 'contain',
+                          borderRadius: 6,
+                          border: '1px solid var(--c2)',
+                          background: '#fff',
+                        }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <strong style={{ display: 'block', fontSize: 13.5, lineHeight: 1.3 }}>
+                          {p.title}
+                        </strong>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 2 }}>
+                          <span className="muted" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                            {p.categoryLabel} {p.sku ? `· SKU: ${p.sku}` : ''} · {p.images.length} photos
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              padding: '1px 7px',
+                              borderRadius: 5,
+                              background: !isAvail ? '#fdecea' : stockNum <= 10 ? '#fff8e1' : '#e6f7ee',
+                              color: !isAvail ? '#b3261e' : stockNum <= 10 ? '#8a5300' : '#0a7a42',
+                            }}
+                          >
+                            {!isAvail ? 'Out of stock' : `${stockNum} in stock`}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inline Quick Price & Stock Controls */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <label style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 2, margin: 0 }}>
+                        <span className="muted">Price ₹</span>
+                        <input
+                          type="number"
+                          min={1}
+                          className="form-control"
+                          style={{ width: 72, height: 30, padding: '2px 6px', fontSize: 12 }}
+                          value={qe.price}
+                          onChange={(e) =>
+                            setQuickEdits((prev) => ({
+                              ...prev,
+                              [p.id]: { ...qe, price: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 2, margin: 0 }}>
+                        <span className="muted">MRP ₹</span>
+                        <input
+                          type="number"
+                          min={1}
+                          className="form-control"
+                          style={{ width: 72, height: 30, padding: '2px 6px', fontSize: 12 }}
+                          value={qe.mrp}
+                          onChange={(e) =>
+                            setQuickEdits((prev) => ({
+                              ...prev,
+                              [p.id]: { ...qe, mrp: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 2, margin: 0 }}>
+                        <span className="muted">Stock</span>
+                        <input
+                          type="number"
+                          min={0}
+                          className="form-control"
+                          style={{ width: 66, height: 30, padding: '2px 6px', fontSize: 12 }}
+                          value={qe.stockQty}
+                          onChange={(e) =>
+                            setQuickEdits((prev) => ({
+                              ...prev,
+                              [p.id]: { ...qe, stockQty: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                      {hasQuickChanges && (
                         <button
                           type="button"
                           className="hz-btn"
-                          style={{ minHeight: 32, padding: '0 10px', fontSize: 12, background: '#b3261e', color: '#fff' }}
+                          style={{ minHeight: 30, padding: '0 10px', fontSize: 11, marginTop: 14 }}
                           disabled={savingProdId === p.id}
-                          onClick={() => void handleDeleteProduct(p.id)}
+                          onClick={() => {
+                            const nextStock = Math.max(0, Math.round(Number(qe.stockQty) || 0));
+                            void handlePatchProduct(p.id, {
+                              price: Math.max(1, Math.round(Number(qe.price) || p.price)),
+                              mrp: Math.max(1, Math.round(Number(qe.mrp) || p.mrp)),
+                              stockQty: nextStock,
+                              inStock: nextStock > 0,
+                            });
+                          }}
                         >
-                          Confirm Delete
+                          Save
                         </button>
-                        <button
-                          type="button"
-                          className="hz-btn hz-btn--secondary"
-                          style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                          onClick={() => setConfirmDeleteProdId(null)}
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         className="hz-btn hz-btn--secondary"
-                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12, color: '#b3261e' }}
-                        onClick={() => setConfirmDeleteProdId(p.id)}
+                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                        onClick={() => void openEditProduct(p)}
                       >
-                        Delete
+                        Edit
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="hz-btn hz-btn--secondary"
-                      style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
-                      onClick={() => navigate(`/product/${p.id}`)}
-                    >
-                      View
-                    </button>
+                      <button
+                        type="button"
+                        className="hz-btn hz-btn--secondary"
+                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                        disabled={savingProdId === p.id}
+                        onClick={() => handlePatchProduct(p.id, { inStock: !isAvail })}
+                      >
+                        {isAvail ? 'Mark Out' : 'Mark In Stock'}
+                      </button>
+                      <button
+                        type="button"
+                        className="hz-btn hz-btn--secondary"
+                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                        disabled={savingProdId === p.id}
+                        onClick={() => handlePatchProduct(p.id, { onHome: !p.onHome })}
+                      >
+                        {p.onHome ? 'Home: ON' : 'Home: OFF'}
+                      </button>
+                      <button
+                        type="button"
+                        className="hz-btn hz-btn--secondary"
+                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                        disabled={savingProdId === p.id}
+                        onClick={() => handlePatchProduct(p.id, { hidden: !p.hidden })}
+                      >
+                        {p.hidden ? 'Show' : 'Hide'}
+                      </button>
+                      {confirmDeleteProdId === p.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="hz-btn"
+                            style={{ minHeight: 32, padding: '0 10px', fontSize: 12, background: '#b3261e', color: '#fff' }}
+                            disabled={savingProdId === p.id}
+                            onClick={() => void handleDeleteProduct(p.id)}
+                          >
+                            Confirm Delete
+                          </button>
+                          <button
+                            type="button"
+                            className="hz-btn hz-btn--secondary"
+                            style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                            onClick={() => setConfirmDeleteProdId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="hz-btn hz-btn--secondary"
+                          style={{ minHeight: 32, padding: '0 10px', fontSize: 12, color: '#b3261e' }}
+                          onClick={() => setConfirmDeleteProdId(p.id)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="hz-btn hz-btn--secondary"
+                        style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                        onClick={() => navigate(`/product/${p.id}`)}
+                      >
+                        View
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {filteredAdminProducts.length > prodLimit && (
@@ -2787,6 +3229,293 @@ const AdminPageInner: React.FC = () => {
                 ))}
               </div>
             )}
+          </div>
+        )}
+
+        {/* TAB: CUSTOMERS DIRECTORY */}
+        {tab === 'customers' && (
+          <div className="acc-card">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 12,
+                marginBottom: 18,
+              }}
+            >
+              <div>
+                <h2 style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>
+                  Customers ({filteredAdminCustomers.length})
+                </h2>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  Customer profiles aggregated from live orders and support chats.
+                </p>
+              </div>
+              <input
+                type="search"
+                className="form-control"
+                style={{ width: 240 }}
+                placeholder="Search name, phone, email, city…"
+                value={custSearch}
+                onChange={(e) => setCustSearch(e.target.value)}
+              />
+            </div>
+
+            {filteredAdminCustomers.length === 0 ? (
+              <p className="muted">
+                No customers found yet. Customers appear automatically when shoppers place orders or message support.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {filteredAdminCustomers.map((c) => {
+                  const isExpanded = expandedCustomerMobile === c.mobile;
+                  return (
+                    <div
+                      key={c.mobile}
+                      style={{
+                        border: '1px solid var(--c2)',
+                        borderRadius: 10,
+                        padding: 14,
+                        background: '#fff',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 10,
+                        }}
+                      >
+                        <div>
+                          <strong style={{ fontSize: 15 }}>{c.name || 'Shopper'}</strong>{' '}
+                          <span className="muted" style={{ fontSize: 13 }}>
+                            · +91 {c.mobile}
+                            {c.email ? ` · ${c.email}` : ''}
+                          </span>
+                          {(c.addressLine || c.city || c.state || c.pin) && (
+                            <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>
+                              {[c.addressLine, c.city, c.state, c.pin].filter(Boolean).join(', ')}
+                            </div>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 700,
+                              padding: '3px 9px',
+                              borderRadius: 6,
+                              background: '#faf9f4',
+                              border: '1px solid var(--c2)',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {c.orderCount} Orders · {formatINR(c.totalSpent)} Spent
+                          </span>
+                          {c.chatCount > 0 && (
+                            <button
+                              type="button"
+                              className="hz-btn hz-btn--secondary"
+                              style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                              onClick={() => {
+                                setActivePhone(c.mobile);
+                                setTab('chat');
+                              }}
+                            >
+                              Chat ({c.chatCount})
+                            </button>
+                          )}
+                          {c.recentOrders.length > 0 && (
+                            <button
+                              type="button"
+                              className="hz-btn hz-btn--secondary"
+                              style={{ minHeight: 32, padding: '0 10px', fontSize: 12 }}
+                              onClick={() =>
+                                setExpandedCustomerMobile(isExpanded ? null : c.mobile)
+                              }
+                            >
+                              {isExpanded ? 'Hide Orders' : 'Order History'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isExpanded && c.recentOrders.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 12,
+                            paddingTop: 10,
+                            borderTop: '1px solid var(--c2)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                          }}
+                        >
+                          {c.recentOrders.map((ro) => (
+                            <div
+                              key={ro.id}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: 8,
+                                fontSize: 12.5,
+                                background: '#faf9f4',
+                                padding: '6px 10px',
+                                borderRadius: 6,
+                              }}
+                            >
+                              <span>
+                                <strong>#{ro.ref}</strong> · {ro.date} · {ro.itemCount} item(s) · {ro.status}
+                              </span>
+                              <strong style={{ fontVariantNumeric: 'tabular-nums' }}>
+                                {ro.paymentStatus || 'PENDING'} · {formatINR(ro.total)}
+                              </strong>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB: WEBSITE SETTINGS */}
+        {tab === 'site' && (
+          <div className="acc-card">
+            <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
+              Website &amp; Storefront Settings
+            </h2>
+            <p className="muted" style={{ marginBottom: 20, fontSize: 13.5 }}>
+              Update your brand title, top announcement bar, promo headline, support contact info, and footer — changes appear immediately on the live storefront.
+            </p>
+
+            <form onSubmit={handleSaveSiteSettings}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                  gap: 14,
+                }}
+              >
+                <div className="hz-field" style={{ margin: 0 }}>
+                  <label className="form-label" htmlFor="siteStoreName">Store Name</label>
+                  <input
+                    id="siteStoreName"
+                    className="form-control"
+                    required
+                    value={siteSettingsDraft.storeName}
+                    onChange={(e) =>
+                      setSiteSettingsDraft((prev) => ({ ...prev, storeName: e.target.value }))
+                    }
+                  />
+                </div>
+                <div className="hz-field" style={{ margin: 0 }}>
+                  <label className="form-label" htmlFor="siteTagline">Store Tagline</label>
+                  <input
+                    id="siteTagline"
+                    className="form-control"
+                    value={siteSettingsDraft.tagline}
+                    onChange={(e) =>
+                      setSiteSettingsDraft((prev) => ({ ...prev, tagline: e.target.value }))
+                    }
+                  />
+                </div>
+                <div className="hz-field" style={{ margin: 0 }}>
+                  <label className="form-label" htmlFor="siteOffer">Offer Headline</label>
+                  <input
+                    id="siteOffer"
+                    className="form-control"
+                    value={siteSettingsDraft.offerHeadline}
+                    onChange={(e) =>
+                      setSiteSettingsDraft((prev) => ({ ...prev, offerHeadline: e.target.value }))
+                    }
+                  />
+                </div>
+                <div className="hz-field" style={{ margin: 0 }}>
+                  <label className="form-label" htmlFor="siteEmail">Support Email</label>
+                  <input
+                    id="siteEmail"
+                    type="email"
+                    className="form-control"
+                    value={siteSettingsDraft.supportEmail}
+                    onChange={(e) =>
+                      setSiteSettingsDraft((prev) => ({ ...prev, supportEmail: e.target.value }))
+                    }
+                  />
+                </div>
+                <div className="hz-field" style={{ margin: 0 }}>
+                  <label className="form-label" htmlFor="sitePhone">Support Phone / WhatsApp</label>
+                  <input
+                    id="sitePhone"
+                    className="form-control"
+                    placeholder="e.g. +91 9876543210"
+                    value={siteSettingsDraft.supportPhone}
+                    onChange={(e) =>
+                      setSiteSettingsDraft((prev) => ({ ...prev, supportPhone: e.target.value }))
+                    }
+                  />
+                </div>
+                <div className="hz-field" style={{ margin: 0 }}>
+                  <label className="form-label" htmlFor="siteCopyright">Footer Copyright</label>
+                  <input
+                    id="siteCopyright"
+                    className="form-control"
+                    value={siteSettingsDraft.footerCopyright}
+                    onChange={(e) =>
+                      setSiteSettingsDraft((prev) => ({ ...prev, footerCopyright: e.target.value }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="hz-field" style={{ marginTop: 14 }}>
+                <label className="form-label" htmlFor="siteAnnouncement">
+                  Top Announcement Marquee (separate rotating items with ·)
+                </label>
+                <input
+                  id="siteAnnouncement"
+                  className="form-control"
+                  value={siteSettingsDraft.announcementText}
+                  onChange={(e) =>
+                    setSiteSettingsDraft((prev) => ({ ...prev, announcementText: e.target.value }))
+                  }
+                />
+              </div>
+
+              <div className="hz-field" style={{ marginTop: 14 }}>
+                <label className="form-label" htmlFor="siteShipNote">Cart &amp; Checkout Shipping Note</label>
+                <input
+                  id="siteShipNote"
+                  className="form-control"
+                  value={siteSettingsDraft.shippingNote}
+                  onChange={(e) =>
+                    setSiteSettingsDraft((prev) => ({ ...prev, shippingNote: e.target.value }))
+                  }
+                />
+              </div>
+
+              {siteBanner && (
+                <div
+                  className={`kzx-msg ${siteBanner.type === 'err' ? 'error' : 'info'}`}
+                  style={{ marginTop: 14, marginBottom: 14 }}
+                >
+                  {siteBanner.text}
+                </div>
+              )}
+
+              <button type="submit" className="hz-btn" style={{ marginTop: 10 }} disabled={siteSaving}>
+                {siteSaving ? 'Saving…' : 'Save Website Settings'}
+              </button>
+            </form>
           </div>
         )}
 

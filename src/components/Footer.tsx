@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useStore } from '../context/StoreContext';
 
 export const Footer: React.FC = () => {
-  const { navigate, showToast, route } = useStore();
+  const { navigate, showToast, route, siteSettings } = useStore();
   const [email, setEmail] = useState('');
 
   if (route.split('?')[0] === '/address') {
@@ -20,7 +20,7 @@ export const Footer: React.FC = () => {
     <footer className="kz-footer">
       <div className="kz-footer-main">
         <div>
-          <h2>KidsZoon Policy</h2>
+          <h2>{siteSettings.storeName || 'KidsZoon'} Policy</h2>
           <nav className="kz-footer-links" aria-label="Footer menu">
             <a
               href="/help/privacy-policy"
@@ -97,10 +97,24 @@ export const Footer: React.FC = () => {
               →
             </button>
           </form>
+          {(siteSettings.tagline || siteSettings.supportEmail || siteSettings.supportPhone) && (
+            <p style={{ fontSize: 12.5, opacity: 0.85, marginTop: 10, lineHeight: 1.5 }}>
+              {siteSettings.tagline ? <span>{siteSettings.tagline}</span> : null}
+              {(siteSettings.supportEmail || siteSettings.supportPhone) && (
+                <>
+                  {siteSettings.tagline ? <br /> : null}
+                  <span>
+                    Support:{' '}
+                    {[siteSettings.supportEmail, siteSettings.supportPhone].filter(Boolean).join(' · ')}
+                  </span>
+                </>
+              )}
+            </p>
+          )}
         </div>
       </div>
       <div className="kz-footer-bottom">
-        <span>© 2026, KidsZoon</span>
+        <span>{siteSettings.footerCopyright || '© 2026, KidsZoon'}</span>
         <span>India · INR</span>
       </div>
     </footer>

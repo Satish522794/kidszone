@@ -1,5 +1,9 @@
+Options -MultiViews -Indexes
+DirectoryIndex index.html index.php
+
 <IfModule mod_rewrite.c>
   RewriteEngine On
+  RewriteBase /
 
   # Pass Authorization header through Apache/LiteSpeed CGI to PHP
   RewriteCond %{HTTP:Authorization} ^(.*)
@@ -15,12 +19,17 @@
   RewriteCond %{REQUEST_URI} ^/api(/|$)
   RewriteRule ^api(/.*)?$ api/index.php [QSA,L]
 
+  # Serve uploaded images if present; otherwise fallback to api/index.php persistent storage handler
+  RewriteCond %{REQUEST_URI} ^/assets/uploads/
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteRule ^assets/uploads/(.+)$ api/index.php [QSA,L]
+
   # Serve existing files and folders directly (assets, JS, CSS, images)
   RewriteCond %{REQUEST_FILENAME} -f [OR]
   RewriteCond %{REQUEST_FILENAME} -d
   RewriteRule ^ - [L]
 
-  # Fallback all frontend SPA routes to index.html
+  # Fallback all frontend SPA routes (/admin, /category/*, /product/*) directly to index.html
   RewriteRule ^ index.html [L]
 </IfModule>
 

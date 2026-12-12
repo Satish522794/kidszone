@@ -2,7 +2,7 @@ import React from 'react';
 import { useStore } from '../context/StoreContext';
 
 export const CartOfferBanner: React.FC<{ showNote?: boolean }> = ({ showNote = false }) => {
-  const { cart } = useStore();
+  const { cart, siteSettings } = useStore();
   const { totalQty, freeQty, offerRemaining } = cart;
   const step = totalQty > 0 && totalQty % 4 === 0 ? 4 : totalQty % 4;
 
@@ -19,7 +19,7 @@ export const CartOfferBanner: React.FC<{ showNote?: boolean }> = ({ showNote = f
           🎁
         </span>
         <div>
-          <h4>Buy 3 Get 1 FREE</h4>
+          <h4>{siteSettings.offerHeadline || 'Buy 3 Get 1 FREE'}</h4>
           <p className="kz-offer-progress">{progressText}</p>
         </div>
       </div>

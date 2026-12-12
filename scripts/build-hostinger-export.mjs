@@ -53,6 +53,7 @@ function generateSqlDump(products) {
     "  `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '',",
     '  `admin_session_version` INT NOT NULL DEFAULT 1,',
     '  `categories_seeded` TINYINT(1) NOT NULL DEFAULT 1,',
+    '  `site_settings_json` LONGTEXT NULL,',
     '  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
     ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;',
     '',
@@ -67,6 +68,9 @@ function generateSqlDump(products) {
     "  `category_label` VARCHAR(64) NOT NULL DEFAULT 'Shirt & Short',",
     '  `price` INT NOT NULL DEFAULT 0,',
     '  `mrp` INT NOT NULL DEFAULT 0,',
+    '  `stock_qty` INT NOT NULL DEFAULT 100,',
+    '  `in_stock` TINYINT(1) NOT NULL DEFAULT 1,',
+    "  `sku` VARCHAR(64) NOT NULL DEFAULT '',",
     '  `images_json` LONGTEXT NULL,',
     '  `payload_json` LONGTEXT NULL,',
     '  `on_home` TINYINT(1) NOT NULL DEFAULT 0,',
@@ -141,6 +145,9 @@ function generateSqlDump(products) {
     const categoryLabel = String(p.categoryLabel || 'Shirt & Short').slice(0, 64);
     const price = Math.max(0, Math.round(Number(p.price || 0)));
     const mrp = Math.max(price, Math.round(Number(p.mrp || price)));
+    const stockQty = Math.max(0, Math.round(Number(p.stockQty ?? 100)));
+    const inStock = p.inStock === false || stockQty === 0 ? 0 : 1;
+    const sku = String(p.sku || '').slice(0, 64);
     const imagesJson = JSON.stringify(Array.isArray(p.images) ? p.images : []);
     const payloadJson = JSON.stringify(p);
     const onHome = p.onHome ? 1 : 0;
@@ -150,7 +157,7 @@ function generateSqlDump(products) {
     const isCustom = p.isCustom ? 1 : 0;
 
     lines.push(
-      `INSERT IGNORE INTO \`products\` (\`id\`, \`title\`, \`category\`, \`category_label\`, \`price\`, \`mrp\`, \`images_json\`, \`payload_json\`, \`on_home\`, \`home_order\`, \`cat_order\`, \`hidden\`, \`is_custom\`) VALUES (${sqlEscapeString(id)}, ${sqlEscapeString(title)}, ${sqlEscapeString(category)}, ${sqlEscapeString(categoryLabel)}, ${price}, ${mrp}, ${sqlEscapeString(imagesJson)}, ${sqlEscapeString(payloadJson)}, ${onHome}, ${homeOrder}, ${catOrder}, ${hidden}, ${isCustom});`
+      `INSERT IGNORE INTO \`products\` (\`id\`, \`title\`, \`category\`, \`category_label\`, \`price\`, \`mrp\`, \`stock_qty\`, \`in_stock\`, \`sku\`, \`images_json\`, \`payload_json\`, \`on_home\`, \`home_order\`, \`cat_order\`, \`hidden\`, \`is_custom\`) VALUES (${sqlEscapeString(id)}, ${sqlEscapeString(title)}, ${sqlEscapeString(category)}, ${sqlEscapeString(categoryLabel)}, ${price}, ${mrp}, ${stockQty}, ${inStock}, ${sqlEscapeString(sku)}, ${sqlEscapeString(imagesJson)}, ${sqlEscapeString(payloadJson)}, ${onHome}, ${homeOrder}, ${catOrder}, ${hidden}, ${isCustom});`
     );
   }
   lines.push('');

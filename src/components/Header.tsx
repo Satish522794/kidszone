@@ -17,6 +17,7 @@ export const Header: React.FC = () => {
     setMenuDrawerOpen,
     searchOpen,
     setSearchOpen,
+    siteSettings,
   } = useStore();
 
   const visibleCategories = useMemo(
@@ -108,12 +109,19 @@ export const Header: React.FC = () => {
     navigate(q ? `/category?q=${encodeURIComponent(q)}` : '/category');
   };
 
-  const marqueeItems = [
-    '🎁 Buy 3 Get 1 FREE',
-    '🚚 Free Shipping',
-    '💖 Easy Returns',
-    '⭐ Loved by Happy Parents',
-  ];
+  const parsedMarquee = (siteSettings.announcementText || '')
+    .split('·')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const marqueeItems =
+    parsedMarquee.length > 0
+      ? parsedMarquee
+      : [
+          '🎁 Buy 3 Get 1 FREE',
+          '🚚 Free Shipping',
+          '💖 Easy Returns',
+          '⭐ Loved by Happy Parents',
+        ];
 
   return (
     <>
@@ -153,7 +161,7 @@ export const Header: React.FC = () => {
               navigate('/');
             }}
           >
-            <img src="/assets/theme/img/kidzzone-logo.png" alt="KidsZoon" width={108} height={36} decoding="sync" />
+            <img src="/assets/theme/img/kidzzone-logo.png" alt={siteSettings.storeName || 'KidsZoon'} width={108} height={36} decoding="sync" />
           </a>
 
           <nav className="hz-nav" aria-label="Primary navigation">
@@ -313,7 +321,7 @@ export const Header: React.FC = () => {
         aria-label="Menu"
       >
         <div className="hz-drawer__head">
-          <h3>KidsZoon</h3>
+          <h3>{siteSettings.storeName || 'KidsZoon'}</h3>
           <button type="button" onClick={() => setMenuDrawerOpen(false)} aria-label="Close">
             <svg className="hz-icon" viewBox="0 0 24 24">
               <path d="M6 6l12 12M18 6 6 18" />
@@ -536,7 +544,7 @@ export const Header: React.FC = () => {
             </div>
             {cart.discount > 0 && (
               <div className="hz-sum-row" style={{ color: 'var(--kz-pink-ink)', fontWeight: 700 }}>
-                <span>Buy 3 Get 1 FREE</span>
+                <span>{siteSettings.offerHeadline || 'Buy 3 Get 1 FREE'}</span>
                 <span>−{formatINR(cart.discount)}</span>
               </div>
             )}
@@ -544,7 +552,7 @@ export const Header: React.FC = () => {
               <span>Estimated total</span>
               <span>{formatINR(cart.grandTotal)}</span>
             </div>
-            <p className="hz-note">Taxes included. Shipping calculated at checkout.</p>
+            <p className="hz-note">{siteSettings.shippingNote || 'Taxes included. Shipping calculated at checkout.'}</p>
             <a
               href="/address"
               className="hz-btn hz-btn--block"

@@ -16,6 +16,7 @@ import {
   Product,
   PublicGatewayConfig,
   SavedAddress,
+  SiteSettings,
   SupportChatMessage,
 } from '../types';
 import { COLLECTIONS, PRODUCTS as INITIAL_PRODUCTS } from '../data/catalog';
@@ -78,6 +79,7 @@ interface StoreContextValue {
   upsertOrder: (order: Order) => void;
   fetchOrdersByMobile: (mobile: string) => Promise<Order[]>;
   gatewayConfig: PublicGatewayConfig;
+  siteSettings: SiteSettings;
   gatewayConfigLoaded: boolean;
   wsConnected: boolean;
   subscribeOrderRef: (orderRef: string) => void;
@@ -99,6 +101,17 @@ interface StoreContextValue {
   refreshAdminStatus: () => Promise<void>;
   lastAdminEventTick: number;
 }
+
+export const DEFAULT_SITE_SETTINGS: SiteSettings = {
+  storeName: 'KidsZoon',
+  tagline: 'Vibrant everyday clothing for happy kids',
+  announcementText: '🎁 Buy 3 Get 1 FREE · 🚚 Free Shipping · 💖 Easy Returns · ⭐ Loved by Happy Parents',
+  offerHeadline: 'Buy 3 Get 1 FREE',
+  supportEmail: 'kidezonewestyle1@gmail.com',
+  supportPhone: '',
+  shippingNote: 'Taxes included. Shipping calculated at checkout.',
+  footerCopyright: '© 2026, KidsZoon',
+};
 
 const StoreContext = createContext<StoreContextValue | null>(null);
 
@@ -255,7 +268,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         credentials: 'include',
         headers,
       });
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        const errData = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          dbError?: string | null;
+          dbConnected?: boolean;
+          backend?: string;
+          ownerEmail?: string;
+        };
+        if (resp.status === 503 || errData.dbConnected === false) {
+          if (errData.backend === 'hostinger-mysql') {
+            hostingerBackendRef.current = true;
+          }
+          setAdminStatusInfo({
+            passwordLoginEnabled: false,
+            bootstrapAllowed: false,
+            backend: String(errData.backend || 'hostinger-mysql'),
+            dbConnected: false,
+            dbError:
+              errData.dbError ||
+              errData.error ||
+              'Hostinger MySQL database is not connected yet.',
+            ownerEmail: String(errData.ownerEmail || OWNER_ADMIN_EMAIL),
+          });
+        }
+        return;
+      }
       const data = (await resp.json()) as {
         authenticated?: boolean;
         adminEmail?: string | null;
@@ -398,7 +436,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const sig = combined
       .map(
         (p) =>
-          `${p.id}:${p.title}:${p.category}:${p.categoryLabel}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.hidden ? 1 : 0}:${p.images?.[0] || ''}`
+          `${p.id}:${p.title}:${p.category}:${p.categoryLabel}:${p.price}:${p.mrp}:${p.stockQty ?? ''}:${p.inStock === false ? 0 : 1}:${p.sku || ''}:${p.onHome ? 1 : 0}:${p.hidden ? 1 : 0}:${p.images?.[0] || ''}`
       )
       .join('|');
     if (sig === productsSigRef.current) return;
@@ -475,12 +513,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Initial payment gateway config & live summary product catalog load
   useEffect(() => {
     fetch('/api/payments/config')
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok || r.status === 503 ? r.json().catch(() => null) : null))
       .then((data) => {
+        if (data && data.backend === 'hostinger-mysql') {
+          hostingerBackendRef.current = true;
+        }
         if (data && typeof data.cashfreeEnabled === 'boolean') {
-          if (data.backend === 'hostinger-mysql') {
-            hostingerBackendRef.current = true;
-          }
           setGatewayConfig((prev) => ({
             ...prev,
             ...(data as PublicGatewayConfig),
@@ -832,11 +870,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const addToCart = useCallback(
     (product: Product, size: string, qty = 1, color?: string, openDrawer = true) => {
+      const availableStock =
+        typeof product.stockQty === 'number' ? Math.max(0, product.stockQty) : null;
+      if (product.inStock === false || availableStock === 0) {
+        showToast('This item is currently out of stock');
+        return;
+      }
       const itemId = `${product.id}__${size}__${color || ''}`;
+      let clampedOut = false;
       setRawCart((prev) => {
         const existing = prev.find((x) => x.id === itemId);
+        const currentProductQty = prev
+          .filter((x) => x.productId === product.id)
+          .reduce((sum, x) => sum + x.qty, 0);
+        let allowedAdd = qty;
+        if (availableStock !== null && currentProductQty + qty > availableStock) {
+          allowedAdd = Math.max(0, availableStock - currentProductQty);
+          clampedOut = true;
+        }
+        if (allowedAdd <= 0) {
+          return prev;
+        }
         if (existing) {
-          return prev.map((x) => (x.id === itemId ? { ...x, qty: x.qty + qty } : x));
+          return prev.map((x) => (x.id === itemId ? { ...x, qty: x.qty + allowedAdd } : x));
         }
         return [
           ...prev,
@@ -849,10 +905,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             image: product.images[0] || '',
             size,
             color,
-            qty,
+            qty: allowedAdd,
           },
         ];
       });
+      if (clampedOut) {
+        showToast(`Only ${availableStock} left in stock`);
+      }
       if (openDrawer) {
         setCartDrawerOpen(true);
       }
@@ -868,18 +927,40 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           currency: 'INR',
         }
       );
-      showToast('Added to cart');
+      if (!clampedOut) {
+        showToast('Added to cart');
+      }
     },
     [showToast, gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]
   );
 
-  const updateCartQty = useCallback((itemId: string, delta: number) => {
-    setRawCart((prev) =>
-      prev
-        .map((x) => (x.id === itemId ? { ...x, qty: x.qty + delta } : x))
-        .filter((x) => x.qty > 0)
-    );
-  }, []);
+  const updateCartQty = useCallback(
+    (itemId: string, delta: number) => {
+      setRawCart((prev) =>
+        prev
+          .map((x) => {
+            if (x.id !== itemId) return x;
+            const nextQty = x.qty + delta;
+            if (delta > 0) {
+              const prod = products.find((p) => p.id === x.productId);
+              if (prod && typeof prod.stockQty === 'number') {
+                const otherQty = prev
+                  .filter((o) => o.productId === x.productId && o.id !== itemId)
+                  .reduce((sum, o) => sum + o.qty, 0);
+                const maxForItem = Math.max(0, prod.stockQty - otherQty);
+                if (nextQty > maxForItem) {
+                  showToast(`Only ${prod.stockQty} available in stock`);
+                  return { ...x, qty: Math.max(x.qty, maxForItem) };
+                }
+              }
+            }
+            return { ...x, qty: nextQty };
+          })
+          .filter((x) => x.qty > 0)
+      );
+    },
+    [products, showToast]
+  );
 
   const removeFromCart = useCallback((itemId: string) => {
     setRawCart((prev) => prev.filter((x) => x.id !== itemId));
@@ -994,6 +1075,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [orders, subscribeOrderRef, upsertOrder]
   );
 
+  const siteSettings = useMemo<SiteSettings>(
+    () => ({
+      ...DEFAULT_SITE_SETTINGS,
+      ...(gatewayConfig.siteSettings || {}),
+    }),
+    [gatewayConfig.siteSettings]
+  );
+
   return (
     <StoreContext.Provider
       value={{
@@ -1029,6 +1118,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         upsertOrder,
         fetchOrdersByMobile,
         gatewayConfig,
+        siteSettings,
         gatewayConfigLoaded,
         wsConnected,
         subscribeOrderRef,

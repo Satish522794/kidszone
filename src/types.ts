@@ -42,6 +42,9 @@ export interface Product {
   onHome: boolean;
   homeOrder: number;
   catOrder: number;
+  stockQty?: number;
+  inStock?: boolean;
+  sku?: string;
   hidden?: boolean;
   isCustom?: boolean;
 }
@@ -125,6 +128,18 @@ export interface CollectionInfo {
   hidden?: boolean;
 }
 
+export interface SiteSettings {
+  storeName: string;
+  tagline: string;
+  announcementText: string;
+  offerHeadline: string;
+  supportEmail: string;
+  supportPhone: string;
+  shippingNote: string;
+  footerCopyright: string;
+  updatedAt?: string;
+}
+
 export interface PublicGatewayConfig {
   activeGateway: PaymentGatewayId;
   smbupiEnabled: boolean;
@@ -134,6 +149,7 @@ export interface PublicGatewayConfig {
   cashfreeEnv: 'sandbox' | 'production';
   facebookPixelEnabled: boolean;
   facebookPixelId: string;
+  siteSettings?: SiteSettings;
   backend?: string;
 }
 
@@ -151,6 +167,33 @@ export interface AdminPixelSettings {
   enabled: boolean;
   pixelId: string;
   updatedAt: string;
+}
+
+export interface AdminCustomerOrderSummary {
+  id: string;
+  ref: string;
+  date: string;
+  status: string;
+  paymentStatus?: PaymentStatus;
+  total: number;
+  itemCount: number;
+}
+
+export interface AdminCustomerSummary {
+  mobile: string;
+  name: string;
+  email: string;
+  city: string;
+  state: string;
+  pin: string;
+  addressLine: string;
+  orderCount: number;
+  paidOrderCount: number;
+  totalSpent: number;
+  lastOrderAt: string;
+  lastOrderRef: string;
+  chatCount: number;
+  recentOrders: AdminCustomerOrderSummary[];
 }
 
 export interface SupportChatMessage {

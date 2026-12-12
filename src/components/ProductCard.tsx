@@ -43,6 +43,8 @@ export const ProductCard: React.FC<{ product: Product; priority?: boolean }> = (
     }
   }, [displayImg]);
 
+  const isSoldOut = product.inStock === false || product.stockQty === 0;
+
   return (
     <a
       href={`/product/${product.id}`}
@@ -53,7 +55,7 @@ export const ProductCard: React.FC<{ product: Product; priority?: boolean }> = (
       }}
     >
       <div className={`hz-card__media ${loaded || allFailed ? 'is-loaded' : ''}`}>
-        <span className="hz-badge">Sale</span>
+        <span className="hz-badge">{isSoldOut ? 'Sold out' : 'Sale'}</span>
         {displayImg && !allFailed ? (
           <img
             ref={imgRef}

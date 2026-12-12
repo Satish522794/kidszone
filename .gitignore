@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+api/config.php
+hostinger-export/public_html/api/config.php
+storage/
+data/store.json
+public/assets/uploads/

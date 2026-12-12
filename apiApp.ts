@@ -41,6 +41,9 @@ interface CatalogProduct {
   onHome: boolean;
   homeOrder: number;
   catOrder: number;
+  stockQty?: number;
+  inStock?: boolean;
+  sku?: string;
   hidden?: boolean;
   isCustom?: boolean;
 }
@@ -111,10 +114,23 @@ interface StoredCategory {
   hidden: boolean;
 }
 
+interface StoredSiteSettings {
+  storeName: string;
+  tagline: string;
+  announcementText: string;
+  offerHeadline: string;
+  supportEmail: string;
+  supportPhone: string;
+  shippingNote: string;
+  footerCopyright: string;
+  updatedAt: string;
+}
+
 interface PersistentStore {
   smbupi: StoredSmbUpi;
   cashfree: StoredCashfree;
   pixel: StoredPixel;
+  siteSettings: StoredSiteSettings;
   adminPassHash: string;
   adminSessionVersion: number;
   categories: StoredCategory[];
@@ -594,6 +610,18 @@ const DEFAULT_CATEGORIES: StoredCategory[] = [
   { slug: 'girls-set', label: 'girls-set', colorTheme: 'coral', sortOrder: 4, showOnHome: true, hidden: false },
 ];
 
+const DEFAULT_SITE_SETTINGS: StoredSiteSettings = {
+  storeName: 'KidsZoon',
+  tagline: 'Stay vibrant together',
+  announcementText: '🎁 Buy 3 Get 1 FREE · 🚚 Free Shipping · 💖 Easy Returns · ⭐ Loved by Happy Parents',
+  offerHeadline: 'Buy 3 Get 1 FREE',
+  supportEmail: 'support@kidszoon.com',
+  supportPhone: '',
+  shippingNote: 'Taxes included. Shipping calculated at checkout.',
+  footerCopyright: '© 2026, KidsZoon',
+  updatedAt: new Date().toISOString(),
+};
+
 function loadStore(): PersistentStore {
   const defaultStore: PersistentStore = {
     smbupi: {
@@ -613,6 +641,7 @@ function loadStore(): PersistentStore {
       pixelId: '',
       updatedAt: new Date().toISOString(),
     },
+    siteSettings: { ...DEFAULT_SITE_SETTINGS },
     adminPassHash: '',
     adminSessionVersion: 1,
     categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
@@ -629,6 +658,7 @@ function loadStore(): PersistentStore {
       smbupi: { ...defaultStore.smbupi, ...(parsed.smbupi || {}) },
       cashfree: { ...defaultStore.cashfree, ...(parsed.cashfree || {}) },
       pixel: { ...defaultStore.pixel, ...(parsed.pixel || {}) },
+      siteSettings: { ...defaultStore.siteSettings, ...(parsed.siteSettings || {}) },
       adminPassHash: typeof parsed.adminPassHash === 'string' ? parsed.adminPassHash : '',
       adminSessionVersion:
         typeof parsed.adminSessionVersion === 'number' && parsed.adminSessionVersion >= 1
@@ -765,6 +795,21 @@ function getEffectivePixel() {
   };
 }
 
+function getEffectiveSiteSettings(): StoredSiteSettings {
+  const s = store.siteSettings || DEFAULT_SITE_SETTINGS;
+  return {
+    storeName: String(s.storeName || DEFAULT_SITE_SETTINGS.storeName).slice(0, 60),
+    tagline: String(s.tagline || DEFAULT_SITE_SETTINGS.tagline).slice(0, 120),
+    announcementText: String(s.announcementText || DEFAULT_SITE_SETTINGS.announcementText).slice(0, 320),
+    offerHeadline: String(s.offerHeadline || DEFAULT_SITE_SETTINGS.offerHeadline).slice(0, 80),
+    supportEmail: String(s.supportEmail || DEFAULT_SITE_SETTINGS.supportEmail).slice(0, 120),
+    supportPhone: String(s.supportPhone || '').slice(0, 32),
+    shippingNote: String(s.shippingNote || DEFAULT_SITE_SETTINGS.shippingNote).slice(0, 200),
+    footerCopyright: String(s.footerCopyright || DEFAULT_SITE_SETTINGS.footerCopyright).slice(0, 100),
+    updatedAt: s.updatedAt || DEFAULT_SITE_SETTINGS.updatedAt,
+  };
+}
+
 export function getPublicGatewayPayload() {
   const smb = getEffectiveSmbUpi();
   const cf = getEffectiveCashfree();
@@ -785,6 +830,7 @@ export function getPublicGatewayPayload() {
     cashfreeEnv: cf.env,
     facebookPixelEnabled: Boolean(px.enabled && px.pixelId),
     facebookPixelId: px.enabled ? px.pixelId : '',
+    siteSettings: getEffectiveSiteSettings(),
   };
 }
 
@@ -1261,6 +1307,12 @@ async function computeAuthoritativeItems(
       }
     }
 
+    const prodStockQty = typeof prod.stockQty === 'number' ? prod.stockQty : 100;
+    const prodInStock = prod.inStock !== false && prodStockQty > 0;
+    if (!prodInStock) {
+      return { error: `"${prod.title}" is currently out of stock.`, items: [], subtotal: 0, discount: 0, total: 0 };
+    }
+
     const lineId = `${prod.id}__${size}__${color || ''}`;
     const existing = normalized.find((n) => n.id === lineId);
     if (existing) {
@@ -1277,6 +1329,24 @@ async function computeAuthoritativeItems(
         color,
         qty,
       });
+    }
+  }
+
+  // Enforce combined requested qty per product does not exceed available stockQty
+  const qtyByProduct = new Map<string, number>();
+  for (const item of normalized) {
+    qtyByProduct.set(item.productId, (qtyByProduct.get(item.productId) || 0) + item.qty);
+  }
+  for (const [pid, reqTotal] of qtyByProduct.entries()) {
+    const prod = catalogMap.get(pid);
+    if (prod && typeof prod.stockQty === 'number' && reqTotal > prod.stockQty) {
+      return {
+        error: `Only ${prod.stockQty} unit(s) left in stock for "${prod.title}".`,
+        items: [],
+        subtotal: 0,
+        discount: 0,
+        total: 0,
+      };
     }
   }
 
@@ -1346,6 +1416,8 @@ function broadcastChatMessage(msg: StoredChatMsg) {
 }
 
 function toSummaryProduct(p: CatalogProduct) {
+  const stockQty = typeof p.stockQty === 'number' ? Math.max(0, Math.round(p.stockQty)) : 100;
+  const inStock = p.inStock !== false && stockQty > 0;
   return {
     id: p.id,
     title: p.title,
@@ -1359,6 +1431,9 @@ function toSummaryProduct(p: CatalogProduct) {
     images: (p.images || []).slice(0, 2),
     rating: p.rating,
     reviewCount: p.reviewCount,
+    stockQty,
+    inStock,
+    sku: p.sku || '',
     hidden: Boolean(p.hidden),
     isCustom: Boolean(p.isCustom),
   };
@@ -1764,7 +1839,15 @@ export function createApiApp(): express.Express {
     }
 
     const computed = await computeAuthoritativeItems(body.items);
-    if (!computed || computed.total < 1) {
+    if (!computed) {
+      res.status(422).json({ ok: false, message: 'Cart is empty or invalid order total.' });
+      return;
+    }
+    if ('error' in computed && computed.error) {
+      res.status(422).json({ ok: false, message: computed.error });
+      return;
+    }
+    if (computed.total < 1) {
       res.status(422).json({ ok: false, message: 'Cart is empty or invalid order total.' });
       return;
     }
@@ -1899,8 +1982,21 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      for (const item of computed.items) {
+        const prod = catalogMap.get(item.productId);
+        if (prod && typeof prod.stockQty === 'number') {
+          const nextStock = Math.max(0, prod.stockQty - item.qty);
+          store.productOverrides[item.productId] = {
+            ...(store.productOverrides[item.productId] || {}),
+            stockQty: nextStock,
+            inStock: nextStock > 0,
+          };
+        }
+      }
+
       store.orders.unshift(newOrder);
       saveStore(store);
+      broadcastProductsUpdate();
       broadcastOrderEvent('order:created', newOrder);
       ensurePendingSyncLoop();
 
@@ -1973,8 +2069,21 @@ export function createApiApp(): express.Express {
       newOrder.cfOrderId = String(cfRes.data.cf_order_id);
     }
 
+    for (const item of computed.items) {
+      const prod = catalogMap.get(item.productId);
+      if (prod && typeof prod.stockQty === 'number') {
+        const nextStock = Math.max(0, prod.stockQty - item.qty);
+        store.productOverrides[item.productId] = {
+          ...(store.productOverrides[item.productId] || {}),
+          stockQty: nextStock,
+          inStock: nextStock > 0,
+        };
+      }
+    }
+
     store.orders.unshift(newOrder);
     saveStore(store);
+    broadcastProductsUpdate();
     broadcastOrderEvent('order:created', newOrder);
     ensurePendingSyncLoop();
 
@@ -2668,6 +2777,156 @@ export function createApiApp(): express.Express {
     res.json({ message: msg });
   });
 
+  // Customer Management Summary API
+  app.get('/api/admin/customers', requireAdmin, (_req, res) => {
+    const map = new Map<
+      string,
+      {
+        mobile: string;
+        name: string;
+        email: string;
+        city: string;
+        state: string;
+        pin: string;
+        addressLine: string;
+        orderCount: number;
+        paidOrderCount: number;
+        totalSpent: number;
+        lastOrderAt: string;
+        lastOrderRef: string;
+        chatCount: number;
+        recentOrders: Array<{
+          id: string;
+          ref: string;
+          date: string;
+          status: string;
+          paymentStatus: 'PENDING' | 'PAID' | 'FAILED';
+          total: number;
+          itemCount: number;
+        }>;
+      }
+    >();
+
+    for (const o of store.orders) {
+      const mobile = String(o.address?.number || '').replace(/\D+/g, '').slice(-10);
+      if (!mobile) continue;
+      const fullName =
+        String(o.address?.name || `${o.address?.fname || ''} ${o.address?.lname || ''}`.trim() || 'Shopper').trim();
+      const addrLine = [o.address?.flat, o.address?.area, o.address?.landmark].filter(Boolean).join(', ');
+      const existing = map.get(mobile);
+      const isPaid = o.paymentStatus === 'PAID';
+      const itemCount = Array.isArray(o.items) ? o.items.reduce((s, it) => s + Number(it.qty || 1), 0) : 1;
+      const ordSummary = {
+        id: o.id,
+        ref: o.ref,
+        date: o.date,
+        status: o.status,
+        paymentStatus: o.paymentStatus,
+        total: Number(o.total || 0),
+        itemCount,
+      };
+      if (!existing) {
+        map.set(mobile, {
+          mobile,
+          name: fullName,
+          email: String(o.address?.email || ''),
+          city: String(o.address?.city || ''),
+          state: String(o.address?.state || ''),
+          pin: String(o.address?.pin || ''),
+          addressLine: addrLine,
+          orderCount: 1,
+          paidOrderCount: isPaid ? 1 : 0,
+          totalSpent: isPaid ? Number(o.total || 0) : 0,
+          lastOrderAt: o.createdAt || o.date,
+          lastOrderRef: o.ref,
+          chatCount: 0,
+          recentOrders: [ordSummary],
+        });
+      } else {
+        existing.orderCount += 1;
+        if (isPaid) {
+          existing.paidOrderCount += 1;
+          existing.totalSpent += Number(o.total || 0);
+        }
+        if (existing.recentOrders.length < 10) {
+          existing.recentOrders.push(ordSummary);
+        }
+        if (!existing.email && o.address?.email) existing.email = o.address.email;
+      }
+    }
+
+    for (const msg of store.chats) {
+      const mobile = String(msg.phone || '').replace(/\D+/g, '').slice(-10);
+      if (!mobile) continue;
+      const existing = map.get(mobile);
+      if (existing) {
+        existing.chatCount += 1;
+      } else {
+        map.set(mobile, {
+          mobile,
+          name: msg.customerName || 'Shopper',
+          email: '',
+          city: '',
+          state: '',
+          pin: '',
+          addressLine: '',
+          orderCount: 0,
+          paidOrderCount: 0,
+          totalSpent: 0,
+          lastOrderAt: msg.createdAt,
+          lastOrderRef: '',
+          chatCount: 1,
+          recentOrders: [],
+        });
+      }
+    }
+
+    const customers = Array.from(map.values()).sort(
+      (a, b) => (Date.parse(b.lastOrderAt) || 0) - (Date.parse(a.lastOrderAt) || 0)
+    );
+    res.json({ customers });
+  });
+
+  // Website Settings Admin APIs
+  app.get('/api/admin/site-settings', requireAdmin, (_req, res) => {
+    res.json(getEffectiveSiteSettings());
+  });
+
+  app.put('/api/admin/site-settings', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const cur = getEffectiveSiteSettings();
+    const next: StoredSiteSettings = {
+      storeName:
+        typeof body.storeName === 'string' && body.storeName.trim()
+          ? body.storeName.trim().slice(0, 60)
+          : cur.storeName,
+      tagline: typeof body.tagline === 'string' ? body.tagline.trim().slice(0, 120) : cur.tagline,
+      announcementText:
+        typeof body.announcementText === 'string'
+          ? body.announcementText.trim().slice(0, 320)
+          : cur.announcementText,
+      offerHeadline:
+        typeof body.offerHeadline === 'string' && body.offerHeadline.trim()
+          ? body.offerHeadline.trim().slice(0, 80)
+          : cur.offerHeadline,
+      supportEmail:
+        typeof body.supportEmail === 'string' ? body.supportEmail.trim().slice(0, 120) : cur.supportEmail,
+      supportPhone:
+        typeof body.supportPhone === 'string' ? body.supportPhone.trim().slice(0, 32) : cur.supportPhone,
+      shippingNote:
+        typeof body.shippingNote === 'string' ? body.shippingNote.trim().slice(0, 200) : cur.shippingNote,
+      footerCopyright:
+        typeof body.footerCopyright === 'string' && body.footerCopyright.trim()
+          ? body.footerCopyright.trim().slice(0, 100)
+          : cur.footerCopyright,
+      updatedAt: new Date().toISOString(),
+    };
+    store.siteSettings = next;
+    saveStore(store);
+    broadcastGatewayUpdate();
+    res.json(next);
+  });
+
   const VALID_CATEGORY_THEMES = new Set(['yellow', 'teal', 'blush', 'coral']);
 
   function isSafeImageUrl(url: string): boolean {
@@ -2906,6 +3165,11 @@ export function createApiApp(): express.Express {
       store.categories.find((c) => c.slug === requestedCat) || store.categories[0] || DEFAULT_CATEGORIES[0];
     const price = Math.round(Number(body.price || 0));
     const mrp = Math.max(price, Math.round(Number(body.mrp || price)));
+    const stockQty = Number.isFinite(Number(body.stockQty))
+      ? Math.max(0, Math.min(100000, Math.round(Number(body.stockQty))))
+      : 100;
+    const inStock = typeof body.inStock === 'boolean' ? body.inStock && stockQty > 0 : stockQty > 0;
+    const sku = typeof body.sku === 'string' ? body.sku.trim().slice(0, 64) : '';
     const images = sanitizeImageArray(body.images, body.image);
     const onHome = typeof body.onHome === 'boolean' ? body.onHome : true;
     const hidden = typeof body.hidden === 'boolean' ? body.hidden : false;
@@ -2926,6 +3190,9 @@ export function createApiApp(): express.Express {
       categoryLabel: catObj.label,
       price,
       mrp,
+      stockQty,
+      inStock,
+      sku,
       images,
       rating: 4.9,
       reviewCount: 18,
@@ -2990,6 +3257,19 @@ export function createApiApp(): express.Express {
     }
     if (typeof body.mrp === 'number' && Number.isFinite(body.mrp) && body.mrp >= 1) {
       patch.mrp = Math.max(patch.price ?? target.price, Math.round(body.mrp));
+    }
+    if (typeof body.stockQty === 'number' && Number.isFinite(body.stockQty)) {
+      const nextStock = Math.max(0, Math.min(100000, Math.round(body.stockQty)));
+      patch.stockQty = nextStock;
+      if (typeof body.inStock !== 'boolean') {
+        patch.inStock = nextStock > 0;
+      }
+    }
+    if (typeof body.inStock === 'boolean') {
+      patch.inStock = body.inStock;
+    }
+    if (typeof body.sku === 'string') {
+      patch.sku = body.sku.trim().slice(0, 64);
     }
     if (typeof body.category === 'string') {
       const catSlug = sanitizeCategorySlug(body.category);

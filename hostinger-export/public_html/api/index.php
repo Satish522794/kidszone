@@ -33,6 +33,31 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
     exit;
 }
 
+// Persistent fallback handler for uploaded product images across Hostinger GitHub redeployments
+$earlyMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+$earlyPath = (string)(parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?? '/');
+if ($earlyMethod === 'GET' && preg_match('#^/assets/uploads/(prod_[a-f0-9]{16,40}\.(?:jpg|jpeg|png|webp))$#i', $earlyPath, $upMatch)) {
+    $upName = $upMatch[1];
+    $candidates = [dirname(__DIR__) . '/assets/uploads/' . $upName];
+    if (basename(dirname(__DIR__, 2)) === 'hostinger-export') {
+        $candidates[] = dirname(__DIR__, 3) . '/storage/uploads/' . $upName;
+    }
+    foreach ($candidates as $candFile) {
+        if (is_file($candFile)) {
+            $ext = strtolower(pathinfo($candFile, PATHINFO_EXTENSION));
+            $mime = $ext === 'png' ? 'image/png' : ($ext === 'webp' ? 'image/webp' : 'image/jpeg');
+            header('Content-Type: ' . $mime, true);
+            header('Cache-Control: public, max-age=31536000, immutable', true);
+            header('X-Content-Type-Options: nosniff', true);
+            header_remove('X-LiteSpeed-Cache-Control');
+            readfile($candFile);
+            exit;
+        }
+    }
+    http_response_code(404);
+    exit;
+}
+
 const CASHFREE_VERIFY_API_VERSION = '2025-01-01';
 const CASHFREE_CREATE_API_VERSION = '2022-01-01';
 const ADMIN_COOKIE_NAME = 'kz_admin_sess';
@@ -647,6 +672,7 @@ function ensureDatabaseSchema(PDO $pdo): void
               `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '',
               `admin_session_version` INT NOT NULL DEFAULT 1,
               `categories_seeded` TINYINT(1) NOT NULL DEFAULT 0,
+              `site_settings_json` LONGTEXT NULL,
               `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         ");
@@ -671,6 +697,9 @@ function ensureDatabaseSchema(PDO $pdo): void
               `category_label` VARCHAR(64) NOT NULL DEFAULT 'Shirt & Short',
               `price` INT NOT NULL DEFAULT 0,
               `mrp` INT NOT NULL DEFAULT 0,
+              `stock_qty` INT NOT NULL DEFAULT 100,
+              `in_stock` TINYINT(1) NOT NULL DEFAULT 1,
+              `sku` VARCHAR(64) NOT NULL DEFAULT '',
               `images_json` LONGTEXT NULL,
               `payload_json` LONGTEXT NULL,
               `on_home` TINYINT(1) NOT NULL DEFAULT 0,
@@ -742,6 +771,21 @@ function ensureDatabaseSchema(PDO $pdo): void
         }
         if (!isset($colSet['categories_seeded'])) {
             $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `categories_seeded` TINYINT(1) NOT NULL DEFAULT 0 AFTER `admin_session_version`");
+        }
+        if (!isset($colSet['site_settings_json'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `site_settings_json` LONGTEXT NULL AFTER `categories_seeded`");
+        }
+
+        $pCols = $pdo->query('SHOW COLUMNS FROM `products`')->fetchAll(PDO::FETCH_COLUMN);
+        $pColSet = array_flip(is_array($pCols) ? $pCols : []);
+        if (!isset($pColSet['stock_qty'])) {
+            $pdo->exec("ALTER TABLE `products` ADD COLUMN `stock_qty` INT NOT NULL DEFAULT 100 AFTER `mrp`");
+        }
+        if (!isset($pColSet['in_stock'])) {
+            $pdo->exec("ALTER TABLE `products` ADD COLUMN `in_stock` TINYINT(1) NOT NULL DEFAULT 1 AFTER `stock_qty`");
+        }
+        if (!isset($pColSet['sku'])) {
+            $pdo->exec("ALTER TABLE `products` ADD COLUMN `sku` VARCHAR(64) NOT NULL DEFAULT '' AFTER `in_stock`");
         }
 
         $pdo->exec("INSERT IGNORE INTO store_settings (id, active_gateway, cashfree_enabled, cashfree_env, facebook_pixel_enabled, admin_session_version, categories_seeded) VALUES (1, 'cashfree', 1, 'production', 1, 1, 0)");
@@ -865,6 +909,43 @@ function getEffectivePixel(PDO $pdo, array $cfg): array
     ];
 }
 
+function getDefaultSiteSettings(): array
+{
+    return [
+        'storeName' => 'KidsZoon',
+        'tagline' => 'Stay vibrant together',
+        'announcementText' => '🎁 Buy 3 Get 1 FREE · 🚚 Free Shipping · 💖 Easy Returns · ⭐ Loved by Happy Parents',
+        'offerHeadline' => 'Buy 3 Get 1 FREE',
+        'supportEmail' => 'support@kidszoon.com',
+        'supportPhone' => '',
+        'shippingNote' => 'Taxes included. Shipping calculated at checkout.',
+        'footerCopyright' => '© 2026, KidsZoon',
+        'updatedAt' => gmdate('c'),
+    ];
+}
+
+function getEffectiveSiteSettings(PDO $pdo): array
+{
+    $row = getSettingsRow($pdo);
+    $defaults = getDefaultSiteSettings();
+    $raw = trim((string)($row['site_settings_json'] ?? ''));
+    $parsed = $raw !== '' ? json_decode($raw, true) : null;
+    if (!is_array($parsed)) {
+        return $defaults;
+    }
+    return [
+        'storeName' => substr(trim((string)($parsed['storeName'] ?? $defaults['storeName'])) ?: $defaults['storeName'], 0, 60),
+        'tagline' => substr(trim((string)($parsed['tagline'] ?? $defaults['tagline'])), 0, 120),
+        'announcementText' => substr(trim((string)($parsed['announcementText'] ?? $defaults['announcementText'])), 0, 320),
+        'offerHeadline' => substr(trim((string)($parsed['offerHeadline'] ?? $defaults['offerHeadline'])) ?: $defaults['offerHeadline'], 0, 80),
+        'supportEmail' => substr(trim((string)($parsed['supportEmail'] ?? $defaults['supportEmail'])), 0, 120),
+        'supportPhone' => substr(trim((string)($parsed['supportPhone'] ?? '')), 0, 32),
+        'shippingNote' => substr(trim((string)($parsed['shippingNote'] ?? $defaults['shippingNote'])), 0, 200),
+        'footerCopyright' => substr(trim((string)($parsed['footerCopyright'] ?? $defaults['footerCopyright'])) ?: $defaults['footerCopyright'], 0, 100),
+        'updatedAt' => (string)($parsed['updatedAt'] ?? ($row['updated_at'] ?? gmdate('c'))),
+    ];
+}
+
 function getPublicGatewayPayload(PDO $pdo, array $cfg): array
 {
     $row = getSettingsRow($pdo);
@@ -892,6 +973,7 @@ function getPublicGatewayPayload(PDO $pdo, array $cfg): array
         'cashfreeEnv' => $cf['env'],
         'facebookPixelEnabled' => $px['enabled'] && $px['pixelId'] !== '',
         'facebookPixelId' => $px['enabled'] ? $px['pixelId'] : '',
+        'siteSettings' => getEffectiveSiteSettings($pdo),
         'backend' => 'hostinger-mysql',
     ];
 }
@@ -1109,11 +1191,19 @@ function rowToProduct(array $row, bool $summary = false): array
         $catLabel = $catMap[$cat] ?? 'Shirt & Short';
     }
 
+    $stockQty = isset($row['stock_qty']) ? max(0, (int)$row['stock_qty']) : (int)($payload['stockQty'] ?? 100);
+    $inStockFlag = isset($row['in_stock']) ? (bool)((int)$row['in_stock']) : ($payload['inStock'] ?? true);
+    $inStock = $inStockFlag && $stockQty > 0;
+    $sku = trim((string)($row['sku'] ?? ($payload['sku'] ?? '')));
+
     $base = [
         'id' => (string)$row['id'],
         'title' => (string)$row['title'],
         'price' => (int)$row['price'],
         'mrp' => max((int)$row['price'], (int)$row['mrp']),
+        'stockQty' => $stockQty,
+        'inStock' => $inStock,
+        'sku' => $sku,
         'category' => $cat,
         'categoryLabel' => $catLabel,
         'catOrder' => (int)$row['cat_order'],
@@ -1414,6 +1504,8 @@ if ($method === 'POST' && $route === '/checkout/create-order') {
     }
 
     $normalizedMap = [];
+    $prodStockMap = [];
+    $prodTitleMap = [];
     $prodStmt = $pdo->prepare('SELECT * FROM products WHERE id = ? AND hidden = 0 LIMIT 1');
     foreach ($reqItems as $reqItem) {
         if (!is_array($reqItem) || empty($reqItem['productId'])) {
@@ -1426,6 +1518,11 @@ if ($method === 'POST' && $route === '/checkout/create-order') {
             sendJson(422, ['ok' => false, 'message' => 'Selected product is no longer available.']);
         }
         $prod = rowToProduct($prodRow, false);
+        if (empty($prod['inStock']) || (int)($prod['stockQty'] ?? 0) <= 0) {
+            sendJson(422, ['ok' => false, 'message' => '"' . $prod['title'] . '" is currently out of stock.']);
+        }
+        $prodStockMap[$pid] = (int)($prod['stockQty'] ?? 0);
+        $prodTitleMap[$pid] = (string)$prod['title'];
         $qty = max(1, min(20, (int)($reqItem['qty'] ?? 1)));
         $size = trim((string)($reqItem['size'] ?? 'Standard'));
         if ($size === '') {
@@ -1472,6 +1569,16 @@ if ($method === 'POST' && $route === '/checkout/create-order') {
                 'color' => $color,
                 'qty' => $qty,
             ];
+        }
+    }
+
+    $qtyByProd = [];
+    foreach ($normalizedMap as $nm) {
+        $qtyByProd[$nm['productId']] = ($qtyByProd[$nm['productId']] ?? 0) + (int)$nm['qty'];
+    }
+    foreach ($qtyByProd as $pid => $reqQty) {
+        if ($reqQty > ($prodStockMap[$pid] ?? 0)) {
+            sendJson(422, ['ok' => false, 'message' => 'Only ' . ($prodStockMap[$pid] ?? 0) . ' unit(s) left in stock for "' . ($prodTitleMap[$pid] ?? 'item') . '".']);
         }
     }
 
@@ -1586,6 +1693,11 @@ if ($method === 'POST' && $route === '/checkout/create-order') {
             sendJson(502, ['ok' => false, 'message' => 'SMB UPI did not return a payment URL, QR code, or UPI intent.']);
         }
 
+        $decStmt = $pdo->prepare('UPDATE products SET stock_qty = GREATEST(0, stock_qty - ?), in_stock = CASE WHEN GREATEST(0, stock_qty - ?) > 0 THEN 1 ELSE 0 END WHERE id = ?');
+        foreach ($qtyByProd as $pid => $reqQty) {
+            $decStmt->execute([(int)$reqQty, (int)$reqQty, $pid]);
+        }
+
         $ordRowStmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? LIMIT 1');
         $ordRowStmt->execute([$ordId]);
         sendJson(200, [
@@ -1633,6 +1745,11 @@ if ($method === 'POST' && $route === '/checkout/create-order') {
     $cfOrderId = isset($cfRes['data']['cf_order_id']) ? (string)$cfRes['data']['cf_order_id'] : '';
     if ($cfOrderId !== '') {
         $pdo->prepare('UPDATE orders SET cf_order_id = ? WHERE id = ?')->execute([$cfOrderId, $ordId]);
+    }
+
+    $decStmt = $pdo->prepare('UPDATE products SET stock_qty = GREATEST(0, stock_qty - ?), in_stock = CASE WHEN GREATEST(0, stock_qty - ?) > 0 THEN 1 ELSE 0 END WHERE id = ?');
+    foreach ($qtyByProd as $pid => $reqQty) {
+        $decStmt->execute([(int)$reqQty, (int)$reqQty, $pid]);
     }
 
     $ordRowStmt = $pdo->prepare('SELECT * FROM orders WHERE id = ? LIMIT 1');
@@ -2260,6 +2377,130 @@ if ($method === 'POST' && $route === '/admin/chats/reply') {
     ]);
 }
 
+// Customer Management Summary API
+if ($method === 'GET' && $route === '/admin/customers') {
+    requireAdmin($cfg, $pdo);
+    $ordRows = $pdo->query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 1000')->fetchAll();
+    $chatRows = $pdo->query('SELECT phone, customer_name, created_at FROM chat_messages ORDER BY created_at DESC LIMIT 1000')->fetchAll();
+
+    $custMap = [];
+    foreach ($ordRows as $r) {
+        $ord = rowToOrder($r);
+        $addr = is_array($ord['address'] ?? null) ? $ord['address'] : [];
+        $mobile = substr((string)preg_replace('/\D+/', '', (string)($addr['number'] ?? ($r['customer_mobile'] ?? ''))), -10);
+        if ($mobile === '') {
+            continue;
+        }
+        $fullName = trim((string)($addr['name'] ?? trim((string)($addr['fname'] ?? '') . ' ' . (string)($addr['lname'] ?? '')))) ?: 'Shopper';
+        $addrParts = array_filter([
+            trim((string)($addr['flat'] ?? '')),
+            trim((string)($addr['area'] ?? '')),
+            trim((string)($addr['landmark'] ?? '')),
+        ]);
+        $isPaid = ($ord['paymentStatus'] ?? '') === 'PAID';
+        $itemCount = 0;
+        foreach ($ord['items'] as $it) {
+            $itemCount += max(1, (int)($it['qty'] ?? 1));
+        }
+        $ordSummary = [
+            'id' => $ord['id'],
+            'ref' => $ord['ref'],
+            'date' => $ord['date'],
+            'status' => $ord['status'],
+            'paymentStatus' => $ord['paymentStatus'],
+            'total' => (float)$ord['total'],
+            'itemCount' => $itemCount ?: 1,
+        ];
+        if (!isset($custMap[$mobile])) {
+            $custMap[$mobile] = [
+                'mobile' => $mobile,
+                'name' => $fullName,
+                'email' => (string)($addr['email'] ?? ''),
+                'city' => (string)($addr['city'] ?? ''),
+                'state' => (string)($addr['state'] ?? ''),
+                'pin' => (string)($addr['pin'] ?? ''),
+                'addressLine' => implode(', ', $addrParts),
+                'orderCount' => 1,
+                'paidOrderCount' => $isPaid ? 1 : 0,
+                'totalSpent' => $isPaid ? (float)$ord['total'] : 0.0,
+                'lastOrderAt' => $ord['createdAt'],
+                'lastOrderRef' => $ord['ref'],
+                'chatCount' => 0,
+                'recentOrders' => [$ordSummary],
+            ];
+        } else {
+            $custMap[$mobile]['orderCount'] += 1;
+            if ($isPaid) {
+                $custMap[$mobile]['paidOrderCount'] += 1;
+                $custMap[$mobile]['totalSpent'] += (float)$ord['total'];
+            }
+            if (count($custMap[$mobile]['recentOrders']) < 10) {
+                $custMap[$mobile]['recentOrders'][] = $ordSummary;
+            }
+            if ($custMap[$mobile]['email'] === '' && !empty($addr['email'])) {
+                $custMap[$mobile]['email'] = (string)$addr['email'];
+            }
+        }
+    }
+
+    foreach ($chatRows as $cr) {
+        $mobile = substr((string)preg_replace('/\D+/', '', (string)($cr['phone'] ?? '')), -10);
+        if ($mobile === '') {
+            continue;
+        }
+        if (isset($custMap[$mobile])) {
+            $custMap[$mobile]['chatCount'] += 1;
+        } else {
+            $custMap[$mobile] = [
+                'mobile' => $mobile,
+                'name' => (string)($cr['customer_name'] ?: 'Shopper'),
+                'email' => '',
+                'city' => '',
+                'state' => '',
+                'pin' => '',
+                'addressLine' => '',
+                'orderCount' => 0,
+                'paidOrderCount' => 0,
+                'totalSpent' => 0.0,
+                'lastOrderAt' => gmdate('c', strtotime((string)$cr['created_at']) ?: time()),
+                'lastOrderRef' => '',
+                'chatCount' => 1,
+                'recentOrders' => [],
+            ];
+        }
+    }
+
+    $customers = array_values($custMap);
+    usort($customers, fn($a, $b) => strcmp((string)$b['lastOrderAt'], (string)$a['lastOrderAt']));
+    sendJson(200, ['customers' => $customers]);
+}
+
+// Website Settings APIs
+if ($method === 'GET' && $route === '/admin/site-settings') {
+    requireAdmin($cfg, $pdo);
+    sendJson(200, getEffectiveSiteSettings($pdo));
+}
+
+if ($method === 'PUT' && $route === '/admin/site-settings') {
+    requireAdmin($cfg, $pdo);
+    $body = getJsonBody();
+    $cur = getEffectiveSiteSettings($pdo);
+    $next = [
+        'storeName' => isset($body['storeName']) && trim((string)$body['storeName']) !== '' ? substr(trim((string)$body['storeName']), 0, 60) : $cur['storeName'],
+        'tagline' => isset($body['tagline']) ? substr(trim((string)$body['tagline']), 0, 120) : $cur['tagline'],
+        'announcementText' => isset($body['announcementText']) ? substr(trim((string)$body['announcementText']), 0, 320) : $cur['announcementText'],
+        'offerHeadline' => isset($body['offerHeadline']) && trim((string)$body['offerHeadline']) !== '' ? substr(trim((string)$body['offerHeadline']), 0, 80) : $cur['offerHeadline'],
+        'supportEmail' => isset($body['supportEmail']) ? substr(trim((string)$body['supportEmail']), 0, 120) : $cur['supportEmail'],
+        'supportPhone' => isset($body['supportPhone']) ? substr(trim((string)$body['supportPhone']), 0, 32) : $cur['supportPhone'],
+        'shippingNote' => isset($body['shippingNote']) ? substr(trim((string)$body['shippingNote']), 0, 200) : $cur['shippingNote'],
+        'footerCopyright' => isset($body['footerCopyright']) && trim((string)$body['footerCopyright']) !== '' ? substr(trim((string)$body['footerCopyright']), 0, 100) : $cur['footerCopyright'],
+        'updatedAt' => gmdate('c'),
+    ];
+    $stmt = $pdo->prepare('UPDATE store_settings SET site_settings_json = ? WHERE id = 1');
+    $stmt->execute([json_encode($next, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)]);
+    sendJson(200, $next);
+}
+
 // Category Management APIs
 if ($method === 'GET' && $route === '/admin/categories') {
     requireAdmin($cfg, $pdo);
@@ -2409,6 +2650,12 @@ if ($method === 'POST' && $route === '/admin/uploads') {
     if (@file_put_contents($destPath, $bin) === false) {
         sendJson(500, ['error' => 'Could not save uploaded image to server disk.']);
     }
+    if (basename(dirname(__DIR__, 2)) === 'hostinger-export') {
+        $persistDir = dirname(__DIR__, 3) . '/storage/uploads';
+        if (is_dir($persistDir) || @mkdir($persistDir, 0755, true)) {
+            @file_put_contents($persistDir . '/' . $fileName, $bin);
+        }
+    }
     sendJson(200, ['ok' => true, 'url' => '/assets/uploads/' . $fileName, 'sizeBytes' => strlen($bin)]);
 }
 
@@ -2445,6 +2692,9 @@ if ($method === 'POST' && $route === '/admin/products') {
     }
     $price = (int)round((float)($body['price'] ?? 0));
     $mrp = max($price, (int)round((float)($body['mrp'] ?? $price)));
+    $stockQty = isset($body['stockQty']) && is_numeric($body['stockQty']) ? max(0, min(100000, (int)round((float)$body['stockQty']))) : 100;
+    $inStock = isset($body['inStock']) ? ((bool)$body['inStock'] && $stockQty > 0) : ($stockQty > 0);
+    $sku = substr(trim((string)($body['sku'] ?? '')), 0, 64);
     $images = sanitizeImageArray($body['images'] ?? null, $body['image'] ?? null);
     $onHome = isset($body['onHome']) ? (bool)$body['onHome'] : true;
     $hidden = isset($body['hidden']) ? (bool)$body['hidden'] : false;
@@ -2466,6 +2716,9 @@ if ($method === 'POST' && $route === '/admin/products') {
         'categoryLabel' => $catObj['label'],
         'price' => $price,
         'mrp' => $mrp,
+        'stockQty' => $stockQty,
+        'inStock' => $inStock,
+        'sku' => $sku,
         'images' => $images,
         'rating' => 4.9,
         'reviewCount' => 18,
@@ -2490,7 +2743,7 @@ if ($method === 'POST' && $route === '/admin/products') {
     ];
 
     $stmt = $pdo->prepare(
-        'INSERT INTO products (id, title, category, category_label, price, mrp, images_json, payload_json, on_home, home_order, cat_order, hidden, is_custom) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 1)'
+        'INSERT INTO products (id, title, category, category_label, price, mrp, stock_qty, in_stock, sku, images_json, payload_json, on_home, home_order, cat_order, hidden, is_custom) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 1)'
     );
     $stmt->execute([
         $id,
@@ -2499,6 +2752,9 @@ if ($method === 'POST' && $route === '/admin/products') {
         $catObj['label'],
         $price,
         $mrp,
+        $stockQty,
+        $inStock ? 1 : 0,
+        $sku,
         json_encode($images, JSON_UNESCAPED_SLASHES),
         json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
         $onHome ? 1 : 0,
@@ -2527,6 +2783,19 @@ if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#
     }
     if (isset($body['mrp']) && is_numeric($body['mrp']) && (float)$body['mrp'] >= 1) {
         $prod['mrp'] = max((int)$prod['price'], (int)round((float)$body['mrp']));
+    }
+    if (isset($body['stockQty']) && is_numeric($body['stockQty'])) {
+        $nextStock = max(0, min(100000, (int)round((float)$body['stockQty'])));
+        $prod['stockQty'] = $nextStock;
+        if (!isset($body['inStock'])) {
+            $prod['inStock'] = $nextStock > 0;
+        }
+    }
+    if (isset($body['inStock'])) {
+        $prod['inStock'] = (bool)$body['inStock'];
+    }
+    if (isset($body['sku'])) {
+        $prod['sku'] = substr(trim((string)$body['sku']), 0, 64);
     }
     if (isset($body['category'])) {
         $reqCat = sanitizeCategorySlug((string)$body['category']);
@@ -2567,7 +2836,7 @@ if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#
     }
 
     $upd = $pdo->prepare(
-        'UPDATE products SET title = ?, category = ?, category_label = ?, price = ?, mrp = ?, images_json = ?, payload_json = ?, on_home = ?, hidden = ? WHERE id = ?'
+        'UPDATE products SET title = ?, category = ?, category_label = ?, price = ?, mrp = ?, stock_qty = ?, in_stock = ?, sku = ?, images_json = ?, payload_json = ?, on_home = ?, hidden = ? WHERE id = ?'
     );
     $upd->execute([
         $prod['title'],
@@ -2575,6 +2844,9 @@ if ($method === 'PATCH' && preg_match('#^/admin/products/([a-zA-Z0-9_-]{1,80})$#
         $prod['categoryLabel'],
         (int)$prod['price'],
         (int)$prod['mrp'],
+        (int)($prod['stockQty'] ?? 100),
+        !empty($prod['inStock']) ? 1 : 0,
+        (string)($prod['sku'] ?? ''),
         json_encode($prod['images'], JSON_UNESCAPED_SLASHES),
         json_encode($prod, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
         !empty($prod['onHome']) ? 1 : 0,
