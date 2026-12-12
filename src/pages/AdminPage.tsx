@@ -139,6 +139,8 @@ const AdminPageInner: React.FC = () => {
   const {
     adminToken,
     adminEmail,
+    adminAuthMode,
+    gatewayConfig,
     setAdminSession,
     lastAdminEventTick,
     products: liveStoreProducts,
@@ -149,6 +151,21 @@ const AdminPageInner: React.FC = () => {
   const [authError, setAuthError] = useState<string | null>(null);
   const [backendAuthError, setBackendAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [loginEmail, setLoginEmail] = useState(OWNER_ADMIN_EMAIL);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [adminStatusInfo, setAdminStatusInfo] = useState<{
+    passwordLoginEnabled: boolean;
+    backend: string;
+    dbConnected: boolean;
+    dbError: string | null;
+  }>({
+    passwordLoginEnabled: false,
+    backend: 'unknown',
+    dbConnected: true,
+    dbError: null,
+  });
+
+  const isFirebaseOwner = adminAuthMode === 'firebase' && Boolean(auth.currentUser && isVerifiedOwnerUser(auth.currentUser));
 
   // Dashboard state
   const [tab, setTab] = useState<AdminTab>('cashfree');
@@ -227,13 +244,16 @@ const AdminPageInner: React.FC = () => {
       let [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(activeToken);
 
       if (cfRes.status === 401 || ordRes.status === 401) {
-        const freshToken = await getFreshOwnerToken(true);
-        if (freshToken) {
-          setAdminSession(
-            freshToken,
-            getFirebaseUserEmail(auth.currentUser) || adminEmail || OWNER_ADMIN_EMAIL
-          );
-          [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
+        if (isVerifiedOwnerUser(auth.currentUser)) {
+          const freshToken = await getFreshOwnerToken(true);
+          if (freshToken) {
+            setAdminSession(
+              freshToken,
+              getFirebaseUserEmail(auth.currentUser) || adminEmail || OWNER_ADMIN_EMAIL,
+              'firebase'
+            );
+            [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
+          }
         }
       }
 
@@ -245,7 +265,7 @@ const AdminPageInner: React.FC = () => {
           'Backend could not verify admin token (HTTP 401).';
 
         if (!isVerifiedOwnerUser(auth.currentUser)) {
-          setAdminSession(null, null);
+          setAdminSession(null, null, null);
           setAuthError(errMsg);
           return;
         }
@@ -254,7 +274,16 @@ const AdminPageInner: React.FC = () => {
         return;
       }
 
-      setBackendAuthError(null);
+      const serverErrRes = [cfRes, pxRes, ordRes, chatRes, prodRes].find((r) => r.status >= 500);
+      if (serverErrRes) {
+        const errPayload = await serverErrRes.json().catch(() => ({} as { error?: string }));
+        const errMsg =
+          (typeof errPayload?.error === 'string' && errPayload.error) ||
+          `Backend database error (HTTP ${serverErrRes.status}). Verify api/config.php MySQL credentials and kidszoon_database.sql import.`;
+        setBackendAuthError(errMsg);
+      } else {
+        setBackendAuthError(null);
+      }
 
       if (cfRes.ok) {
         const cfData = (await cfRes.json()) as AdminCashfreeSettings;
@@ -269,11 +298,13 @@ const AdminPageInner: React.FC = () => {
         if (Array.isArray(ordData.orders)) {
           const loaded = ordData.orders as Order[];
           setNodeOrders(loaded);
-          for (const ord of loaded) {
-            const sig = `${ord.status}|${ord.paymentStatus || ''}`;
-            if (syncedOrderSigRef.current.get(ord.ref) !== sig) {
-              syncedOrderSigRef.current.set(ord.ref, sig);
-              void syncAdminOrderToFirestore(ord).catch(() => {});
+          if (isFirebaseOwner) {
+            for (const ord of loaded) {
+              const sig = `${ord.status}|${ord.paymentStatus || ''}`;
+              if (syncedOrderSigRef.current.get(ord.ref) !== sig) {
+                syncedOrderSigRef.current.set(ord.ref, sig);
+                void syncAdminOrderToFirestore(ord).catch(() => {});
+              }
             }
           }
         }
@@ -297,13 +328,66 @@ const AdminPageInner: React.FC = () => {
   }, [adminToken, adminEmail, setAdminSession]);
 
   useEffect(() => {
+    fetch('/api/admin/status')
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          setAdminStatusInfo({
+            passwordLoginEnabled: false,
+            backend: 'hostinger-mysql',
+            dbConnected: false,
+            dbError: d.error || `Backend connection failed (HTTP ${r.status}).`,
+          });
+          return;
+        }
+        setAdminStatusInfo({
+          passwordLoginEnabled: Boolean(d.passwordLoginEnabled),
+          backend: String(d.backend || 'node'),
+          dbConnected: d.dbConnected !== false,
+          dbError: null,
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (!adminToken) return;
     loadAdminData();
+    if (!isFirebaseOwner) return;
     const unsubOrders = subscribeAdminOrders((fsList) => {
       setFsOrders(fsList.map(firestoreSummaryToOrder));
     });
     return () => unsubOrders();
-  }, [adminToken, lastAdminEventTick, loadAdminData]);
+  }, [adminToken, lastAdminEventTick, isFirebaseOwner, loadAdminData]);
+
+  const handlePasswordSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setBackendAuthError(null);
+    setAuthSubmitting(true);
+    try {
+      const resp = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: loginEmail.trim(),
+          password: loginPassword,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.token) {
+        setAuthError(data.error || `Admin sign-in failed (HTTP ${resp.status}).`);
+        return;
+      }
+      setLoginPassword('');
+      setAdminSession(data.token, data.email || OWNER_ADMIN_EMAIL, 'password');
+      showToast('Signed in to Hostinger Admin');
+    } catch {
+      setAuthError('Could not connect to admin backend server.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
@@ -312,7 +396,7 @@ const AdminPageInner: React.FC = () => {
     try {
       const fbUser = await signInOwnerWithGoogle();
       const token = await fbUser.getIdToken(true);
-      setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL);
+      setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL, 'firebase');
       showToast('Signed in as store owner');
     } catch (err) {
       setAuthError(
@@ -357,12 +441,14 @@ const AdminPageInner: React.FC = () => {
       const savedCf = data as AdminCashfreeSettings;
       setCfSettings(savedCf);
       setCfSecretInput('');
-      await savePublicStoreSettings({
-        cashfreeEnabled: savedCf.enabled,
-        cashfreeEnv: savedCf.env,
-        facebookPixelEnabled: pixelSettings.enabled,
-        facebookPixelId: pixelSettings.pixelId,
-      }).catch(() => {});
+      if (isFirebaseOwner) {
+        await savePublicStoreSettings({
+          cashfreeEnabled: savedCf.enabled,
+          cashfreeEnv: savedCf.env,
+          facebookPixelEnabled: pixelSettings.enabled,
+          facebookPixelId: pixelSettings.pixelId,
+        }).catch(() => {});
+      }
       setCfBanner({
         type: 'ok',
         text: 'Payment gateway updated & synced in real time.',
@@ -430,12 +516,14 @@ const AdminPageInner: React.FC = () => {
       }
       const savedPx = data as AdminPixelSettings;
       setPixelSettings(savedPx);
-      await savePublicStoreSettings({
-        cashfreeEnabled: cfSettings.enabled,
-        cashfreeEnv: cfSettings.env,
-        facebookPixelEnabled: savedPx.enabled,
-        facebookPixelId: savedPx.pixelId,
-      }).catch(() => {});
+      if (isFirebaseOwner) {
+        await savePublicStoreSettings({
+          cashfreeEnabled: cfSettings.enabled,
+          cashfreeEnv: cfSettings.env,
+          facebookPixelEnabled: savedPx.enabled,
+          facebookPixelId: savedPx.pixelId,
+        }).catch(() => {});
+      }
       setPixelBanner({
         type: 'ok',
         text: cleanId
@@ -462,7 +550,9 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.order) {
         const updatedOrder = data.order as Order;
         setNodeOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o)));
-        await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
+        if (isFirebaseOwner) {
+          await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
+        }
         showToast('Order status updated live');
       } else {
         showToast(data.error || 'Could not update order');
@@ -484,7 +574,9 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.order) {
         const updatedOrder = data.order as Order;
         setNodeOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o)));
-        await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
+        if (isFirebaseOwner) {
+          await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
+        }
         showToast(`Cashfree status: ${updatedOrder.paymentStatus}`);
       } else {
         showToast(data.error || 'Could not sync Cashfree status');
@@ -536,7 +628,9 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.product) {
         const added = data.product as Product;
         setAdminProducts((prev) => [added, ...prev]);
-        await upsertFirestoreProduct(added).catch(() => {});
+        if (isFirebaseOwner) {
+          await upsertFirestoreProduct(added).catch(() => {});
+        }
         setNewProdTitle('');
         setNewProdImage('');
         showToast('Product published live to storefront');
@@ -561,7 +655,9 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.product) {
         const updated = data.product as Product;
         setAdminProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-        await upsertFirestoreProduct(updated).catch(() => {});
+        if (isFirebaseOwner) {
+          await upsertFirestoreProduct(updated).catch(() => {});
+        }
         showToast('Product updated in real time');
       } else {
         showToast(data.error || 'Update failed');
@@ -618,15 +714,59 @@ const AdminPageInner: React.FC = () => {
             <h1 style={{ fontSize: 22, fontWeight: 800, marginBottom: 8 }}>
               Owner Admin Sign In
             </h1>
-            <p className="muted" style={{ marginBottom: 20, fontSize: 13.5 }}>
-              Restricted to the store owner Google account ({OWNER_ADMIN_EMAIL}). Sign in to manage Cashfree keys, live orders, products, and Facebook Pixel.
+            <p className="muted" style={{ marginBottom: 18, fontSize: 13.5 }}>
+              Restricted to the store owner ({OWNER_ADMIN_EMAIL}). Sign in to manage Cashfree keys, live orders, products, and Facebook Pixel.
             </p>
+
+            {adminStatusInfo.dbError && (
+              <div className="kzx-msg error" style={{ marginBottom: 14 }}>
+                {adminStatusInfo.dbError}
+              </div>
+            )}
 
             {authError && <div className="kzx-msg error" style={{ marginBottom: 14 }}>{authError}</div>}
 
+            {adminStatusInfo.passwordLoginEnabled && (
+              <form onSubmit={handlePasswordSignIn} style={{ marginBottom: 18 }}>
+                <div className="hz-field" style={{ marginBottom: 10 }}>
+                  <label className="form-label" htmlFor="admEmail">Owner Email</label>
+                  <input
+                    id="admEmail"
+                    type="email"
+                    className="form-control"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                  />
+                </div>
+                <div className="hz-field" style={{ marginBottom: 14 }}>
+                  <label className="form-label" htmlFor="admPass">Owner Admin Password</label>
+                  <input
+                    id="admPass"
+                    type="password"
+                    className="form-control"
+                    placeholder="Enter your /admin password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="hz-btn hz-btn--block"
+                  disabled={authSubmitting}
+                >
+                  {authSubmitting ? 'Signing in…' : 'Open Admin Panel'}
+                </button>
+                <div style={{ textAlign: 'center', margin: '12px 0', fontSize: 12, opacity: 0.65 }}>
+                  OR
+                </div>
+              </form>
+            )}
+
             <button
               type="button"
-              className="hz-btn hz-btn--block"
+              className={adminStatusInfo.passwordLoginEnabled ? 'hz-btn hz-btn--secondary hz-btn--block' : 'hz-btn hz-btn--block'}
               disabled={authSubmitting}
               onClick={handleGoogleSignIn}
             >
@@ -659,6 +799,9 @@ const AdminPageInner: React.FC = () => {
     );
   }
 
+  const isHostingerMysql =
+    gatewayConfig.backend === 'hostinger-mysql' || adminStatusInfo.backend === 'hostinger-mysql';
+
   return (
     <main id="main" style={{ background: 'var(--kz-paper)', minHeight: '76vh', padding: '32px 0 72px' }}>
       <div className="page-width" style={{ maxWidth: 1120 }}>
@@ -680,7 +823,8 @@ const AdminPageInner: React.FC = () => {
               KidsZoon Owner Admin
             </h1>
             <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
-              Signed in as <strong>{adminEmail}</strong>
+              Signed in as <strong>{adminEmail}</strong> ·{' '}
+              {isHostingerMysql ? 'Connected to Hostinger MySQL (Real-Time Sync)' : 'Connected to Live Backend'}
             </p>
           </div>
 

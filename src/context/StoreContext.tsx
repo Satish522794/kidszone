@@ -74,7 +74,8 @@ interface StoreContextValue {
   liveChatReplies: SupportChatMessage[];
   adminToken: string | null;
   adminEmail: string | null;
-  setAdminSession: (token: string | null, email: string | null) => void;
+  adminAuthMode: 'firebase' | 'password' | null;
+  setAdminSession: (token: string | null, email: string | null, mode?: 'firebase' | 'password' | null) => void;
   lastAdminEventTick: number;
 }
 
@@ -162,8 +163,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [gatewayConfigLoaded, setGatewayConfigLoaded] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [liveChatReplies, setLiveChatReplies] = useState<SupportChatMessage[]>([]);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const initialPwAdmin = (() => {
+    try {
+      const raw = sessionStorage.getItem('kz_admin_pw_session_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { token?: string; email?: string; exp?: number };
+      if (parsed?.token && parsed?.email && typeof parsed.exp === 'number' && parsed.exp > Date.now()) {
+        return { token: parsed.token, email: parsed.email };
+      }
+      sessionStorage.removeItem('kz_admin_pw_session_v1');
+      return null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const [adminToken, setAdminToken] = useState<string | null>(() => initialPwAdmin?.token || null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(() => initialPwAdmin?.email || null);
+  const [adminAuthMode, setAdminAuthMode] = useState<'firebase' | 'password' | null>(() =>
+    initialPwAdmin ? 'password' : null
+  );
   const [lastAdminEventTick, setLastAdminEventTick] = useState(0);
 
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
@@ -172,7 +191,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const adminTokenRef = useRef<string | null>(null);
+  const adminTokenRef = useRef<string | null>(initialPwAdmin?.token || null);
+  const adminAuthModeRef = useRef<'firebase' | 'password' | null>(initialPwAdmin ? 'password' : null);
   const subscribedOrdersRef = useRef<Set<string>>(new Set());
   const subscribedPhonesRef = useRef<Set<string>>(new Set());
   const productDetailCacheRef = useRef<Map<string, Product>>(new Map());
@@ -180,15 +200,34 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const baseProductsRef = useRef<Product[]>(INITIAL_PRODUCTS);
   const firestoreOverridesRef = useRef<FirestoreProductOverride[]>([]);
   const productsSigRef = useRef<string>('');
+  const hostingerBackendRef = useRef(false);
 
-  const setAdminSession = useCallback((token: string | null, email: string | null) => {
-    adminTokenRef.current = token;
-    setAdminToken(token);
-    setAdminEmail(email);
-    if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'auth:admin', token }));
-    }
-  }, []);
+  const setAdminSession = useCallback(
+    (token: string | null, email: string | null, mode?: 'firebase' | 'password' | null) => {
+      const nextMode: 'firebase' | 'password' | null = token ? mode || 'firebase' : null;
+      adminTokenRef.current = token;
+      adminAuthModeRef.current = nextMode;
+      setAdminToken(token);
+      setAdminEmail(email);
+      setAdminAuthMode(nextMode);
+      try {
+        if (token && email && nextMode === 'password') {
+          sessionStorage.setItem(
+            'kz_admin_pw_session_v1',
+            JSON.stringify({ token, email, exp: Date.now() + 11 * 3600 * 1000 })
+          );
+        } else {
+          sessionStorage.removeItem('kz_admin_pw_session_v1');
+        }
+      } catch {
+        // ignore sessionStorage errors
+      }
+      if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'auth:admin', token }));
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const onPop = () => {
@@ -282,9 +321,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       })
       .filter((p) => !p.hidden);
 
-    const combined = [...customFromFs, ...mergedBase];
+    const combined = hostingerBackendRef.current ? base.filter((p) => !p.hidden) : [...customFromFs, ...mergedBase];
     const sig = combined
-      .map((p) => `${p.id}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.images?.[0] || ''}`)
+      .map(
+        (p) =>
+          `${p.id}:${p.title}:${p.category}:${p.categoryLabel}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.hidden ? 1 : 0}:${p.images?.[0] || ''}`
+      )
       .join('|');
     if (sig === productsSigRef.current) return;
     productsSigRef.current = sig;
@@ -346,6 +388,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data && typeof data.cashfreeEnabled === 'boolean') {
+          if (data.backend === 'hostinger-mysql') {
+            hostingerBackendRef.current = true;
+          }
           setGatewayConfig((prev) => ({
             ...prev,
             ...(data as PublicGatewayConfig),
@@ -379,10 +424,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         authSettled = true;
         try {
           const token = await fbUser.getIdToken();
-          setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL);
+          setAdminSession(token, getFirebaseUserEmail(fbUser) || OWNER_ADMIN_EMAIL, 'firebase');
         } catch {
           // Keep current session if token refresh fails transiently
         }
+      } else if (adminAuthModeRef.current === 'password') {
+        // Keep active Hostinger password session intact when Firebase user is absent
       } else if (authSettled || !isVerifiedOwnerUser(auth.currentUser)) {
         if (!adminTokenRef.current || !auth.currentUser) {
           setAdminSession(null, null);
@@ -391,6 +438,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const unsubSettings = subscribePublicStoreSettings((fsSettings: FirestorePublicStoreSettings) => {
+      if (hostingerBackendRef.current) return;
       setGatewayConfig((prev) => ({
         ...prev,
         cashfreeEnabled: fsSettings.cashfreeEnabled,
@@ -401,6 +449,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const unsubProducts = subscribeFirestoreProducts((items) => {
+      if (hostingerBackendRef.current) return;
       firestoreOverridesRef.current = items;
       reconcileProducts();
     });
@@ -430,31 +479,36 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let fastPollTimer: ReturnType<typeof setInterval> | null = null;
     let failedAttempts = 0;
 
+    const syncPublicFromApi = () => {
+      fetch('/api/payments/config')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data.cashfreeEnabled === 'boolean') {
+            if (data.backend === 'hostinger-mysql') {
+              hostingerBackendRef.current = true;
+            }
+            setGatewayConfig((prev) => ({
+              ...prev,
+              ...(data as PublicGatewayConfig),
+            }));
+            setGatewayConfigLoaded(true);
+          }
+        })
+        .catch(() => {});
+
+      fetch('/api/products?view=summary')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && Array.isArray(data.products) && data.products.length > 0) {
+            applyServerProducts(data.products as Product[]);
+          }
+        })
+        .catch(() => {});
+    };
+
     const startPollingFallback = () => {
       if (pollTimer || closed) return;
-      pollTimer = setInterval(() => {
-        fetch('/api/payments/config')
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data && typeof data.cashfreeEnabled === 'boolean') {
-              setGatewayConfig((prev) => ({
-                ...prev,
-                ...(data as PublicGatewayConfig),
-              }));
-              setGatewayConfigLoaded(true);
-            }
-          })
-          .catch(() => {});
-
-        fetch('/api/products?view=summary')
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data && Array.isArray(data.products) && data.products.length > 0) {
-              applyServerProducts(data.products as Product[]);
-            }
-          })
-          .catch(() => {});
-      }, 12000);
+      pollTimer = setInterval(syncPublicFromApi, 5000);
 
       fastPollTimer = setInterval(() => {
         if (adminTokenRef.current) {
@@ -476,11 +530,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             })
             .catch(() => {});
         });
-      }, 4000);
+      }, 3500);
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncPublicFromApi();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const connect = () => {
       if (closed) return;
+      if (hostingerBackendRef.current) {
+        startPollingFallback();
+        return;
+      }
       let opened = false;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws`;
@@ -550,7 +615,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         wsRef.current = null;
         if (closed) return;
         if (!opened) failedAttempts += 1;
-        if (failedAttempts >= 2) {
+        if (failedAttempts >= 2 || hostingerBackendRef.current) {
           startPollingFallback();
           return;
         }
@@ -566,6 +631,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     return () => {
       closed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (pollTimer) clearInterval(pollTimer);
       if (fastPollTimer) clearInterval(fastPollTimer);
@@ -844,6 +910,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         liveChatReplies,
         adminToken,
         adminEmail,
+        adminAuthMode,
         setAdminSession,
         lastAdminEventTick,
       }}

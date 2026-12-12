@@ -25,8 +25,12 @@ return [
     // Owner Google Account authorized to open /admin
     'OWNER_ADMIN_EMAIL' => 'kidezonewestyle1@gmail.com',
 
-    // Firebase Project ID for verifying Owner Google Sign-In tokens on /admin
+    // Optional PBKDF2/bcrypt password hash for signing into /admin without Google popup (generated automatically by /hostinger Ready-ZIP Builder)
+    'ADMIN_PASS_HASH' => '',
+
+    // Firebase Project ID & Web API key for verifying Owner Google Sign-In tokens on /admin
     'FIREBASE_PROJECT_ID' => 'gen-lang-client-0855458711',
+    'FIREBASE_WEB_API_KEY' => '',
 
     // Cashfree Production Credentials (also editable live inside /admin)
     'CASHFREE_APP_ID' => '',

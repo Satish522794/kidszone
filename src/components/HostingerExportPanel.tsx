@@ -60,6 +60,7 @@ export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
   const [hxCfSecret, setHxCfSecret] = useState('');
   const [hxCfEnv, setHxCfEnv] = useState<'production' | 'sandbox'>(defaultCashfreeEnv);
   const [hxPixelId, setHxPixelId] = useState('');
+  const [hxAdminPass, setHxAdminPass] = useState('');
 
   useEffect(() => {
     setHxCfEnv(defaultCashfreeEnv);
@@ -153,6 +154,7 @@ export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
           cashfreeSecretKey: hxCfSecret.trim(),
           cashfreeEnv: hxCfEnv,
           facebookPixelId: hxPixelId.trim() || defaultPixelId,
+          adminPassword: hxAdminPass,
         }),
       });
       const data = await resp
@@ -444,6 +446,18 @@ export const HostingerExportPanel: React.FC<HostingerExportPanelProps> = ({
               placeholder={defaultPixelId || 'e.g. 1146580841571722'}
               value={hxPixelId}
               onChange={(e) => setHxPixelId(e.target.value.replace(/[^\d]/g, ''))}
+            />
+          </div>
+          <div className="hz-field" style={{ margin: 0 }}>
+            <label className="form-label" htmlFor="hxAdminPass">Owner /admin Password (Recommended)</label>
+            <input
+              id="hxAdminPass"
+              type="password"
+              minLength={6}
+              className="form-control"
+              placeholder="Min 6 chars — opens /admin directly on Hostinger"
+              value={hxAdminPass}
+              onChange={(e) => setHxAdminPass(e.target.value)}
             />
           </div>
         </div>

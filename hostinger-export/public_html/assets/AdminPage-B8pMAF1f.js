@@ -1,5 +1,5 @@
-import { _ as require_react, a as getFirebaseUserEmail, c as savePublicStoreSettings, d as subscribeAdminOrders, f as syncAdminOrderToFirestore, g as toThumbUrl, h as formatINR, i as auth, l as signInOwnerWithGoogle, m as COLLECTIONS, n as require_jsx_runtime, o as getFreshOwnerToken, p as upsertFirestoreProduct, r as OWNER_ADMIN_EMAIL, s as isVerifiedOwnerUser, t as useStore, u as signOutOwner, v as __toESM } from "./index-DOugcV7R.js";
-import { t as HostingerExportPanel } from "./HostingerExportPanel-CmzvNdNI.js";
+import { _ as require_react, a as getFirebaseUserEmail, c as savePublicStoreSettings, d as subscribeAdminOrders, f as syncAdminOrderToFirestore, g as toThumbUrl, h as formatINR, i as auth, l as signInOwnerWithGoogle, m as COLLECTIONS, n as require_jsx_runtime, o as getFreshOwnerToken, p as upsertFirestoreProduct, r as OWNER_ADMIN_EMAIL, s as isVerifiedOwnerUser, t as useStore, u as signOutOwner, v as __toESM } from "./index-3MAwYr28.js";
+import { t as HostingerExportPanel } from "./HostingerExportPanel-IjpNlBZu.js";
 // src/pages/AdminPage.tsx
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_jsx_runtime = require_jsx_runtime();
@@ -130,10 +130,19 @@ var AdminPage = () => {
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AdminErrorBoundary, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AdminPageInner, {}) });
 };
 var AdminPageInner = () => {
-	const { adminToken, adminEmail, setAdminSession, lastAdminEventTick, products: liveStoreProducts, showToast, navigate } = useStore();
+	const { adminToken, adminEmail, adminAuthMode, gatewayConfig, setAdminSession, lastAdminEventTick, products: liveStoreProducts, showToast, navigate } = useStore();
 	const [authError, setAuthError] = (0, import_react.useState)(null);
 	const [backendAuthError, setBackendAuthError] = (0, import_react.useState)(null);
 	const [authSubmitting, setAuthSubmitting] = (0, import_react.useState)(false);
+	const [loginEmail, setLoginEmail] = (0, import_react.useState)(OWNER_ADMIN_EMAIL);
+	const [loginPassword, setLoginPassword] = (0, import_react.useState)("");
+	const [adminStatusInfo, setAdminStatusInfo] = (0, import_react.useState)({
+		passwordLoginEnabled: false,
+		backend: "unknown",
+		dbConnected: true,
+		dbError: null
+	});
+	const isFirebaseOwner = adminAuthMode === "firebase" && Boolean(auth.currentUser && isVerifiedOwnerUser(auth.currentUser));
 	const [tab, setTab] = (0, import_react.useState)("cashfree");
 	const [cfSettings, setCfSettings] = (0, import_react.useState)({
 		enabled: true,
@@ -196,24 +205,37 @@ var AdminPageInner = () => {
 		try {
 			let [cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(activeToken);
 			if (cfRes.status === 401 || ordRes.status === 401) {
-				const freshToken = await getFreshOwnerToken(true);
-				if (freshToken) {
-					setAdminSession(freshToken, getFirebaseUserEmail(auth.currentUser) || adminEmail || "kidezonewestyle1@gmail.com");
-					[cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
+				if (isVerifiedOwnerUser(auth.currentUser)) {
+					const freshToken = await getFreshOwnerToken(true);
+					if (freshToken) {
+						setAdminSession(freshToken, getFirebaseUserEmail(auth.currentUser) || adminEmail || "kidezonewestyle1@gmail.com", "firebase");
+						[cfRes, pxRes, ordRes, chatRes, prodRes] = await fetchAll(freshToken);
+					}
 				}
 			}
 			if (cfRes.status === 401 || ordRes.status === 401) {
 				const errPayload = await (cfRes.status === 401 ? cfRes : ordRes).json().catch(() => ({}));
 				const errMsg = typeof errPayload?.error === "string" && errPayload.error || "Backend could not verify admin token (HTTP 401).";
 				if (!isVerifiedOwnerUser(auth.currentUser)) {
-					setAdminSession(null, null);
+					setAdminSession(null, null, null);
 					setAuthError(errMsg);
 					return;
 				}
 				setBackendAuthError(errMsg);
 				return;
 			}
-			setBackendAuthError(null);
+			const serverErrRes = [
+				cfRes,
+				pxRes,
+				ordRes,
+				chatRes,
+				prodRes
+			].find((r) => r.status >= 500);
+			if (serverErrRes) {
+				const errPayload = await serverErrRes.json().catch(() => ({}));
+				const errMsg = typeof errPayload?.error === "string" && errPayload.error || `Backend database error (HTTP ${serverErrRes.status}). Verify api/config.php MySQL credentials and kidszoon_database.sql import.`;
+				setBackendAuthError(errMsg);
+			} else setBackendAuthError(null);
 			if (cfRes.ok) {
 				const cfData = await cfRes.json();
 				setCfSettings(cfData);
@@ -227,7 +249,7 @@ var AdminPageInner = () => {
 				if (Array.isArray(ordData.orders)) {
 					const loaded = ordData.orders;
 					setNodeOrders(loaded);
-					for (const ord of loaded) {
+					if (isFirebaseOwner) for (const ord of loaded) {
 						const sig = `${ord.status}|${ord.paymentStatus || ""}`;
 						if (syncedOrderSigRef.current.get(ord.ref) !== sig) {
 							syncedOrderSigRef.current.set(ord.ref, sig);
@@ -254,8 +276,29 @@ var AdminPageInner = () => {
 		setAdminSession
 	]);
 	(0, import_react.useEffect)(() => {
+		fetch("/api/admin/status").then(async (r) => {
+			const d = await r.json().catch(() => ({}));
+			if (!r.ok) {
+				setAdminStatusInfo({
+					passwordLoginEnabled: false,
+					backend: "hostinger-mysql",
+					dbConnected: false,
+					dbError: d.error || `Backend connection failed (HTTP ${r.status}).`
+				});
+				return;
+			}
+			setAdminStatusInfo({
+				passwordLoginEnabled: Boolean(d.passwordLoginEnabled),
+				backend: String(d.backend || "node"),
+				dbConnected: d.dbConnected !== false,
+				dbError: null
+			});
+		}).catch(() => {});
+	}, []);
+	(0, import_react.useEffect)(() => {
 		if (!adminToken) return;
 		loadAdminData();
+		if (!isFirebaseOwner) return;
 		const unsubOrders = subscribeAdminOrders((fsList) => {
 			setFsOrders(fsList.map(firestoreSummaryToOrder));
 		});
@@ -263,8 +306,37 @@ var AdminPageInner = () => {
 	}, [
 		adminToken,
 		lastAdminEventTick,
+		isFirebaseOwner,
 		loadAdminData
 	]);
+	const handlePasswordSignIn = async (e) => {
+		e.preventDefault();
+		setAuthError(null);
+		setBackendAuthError(null);
+		setAuthSubmitting(true);
+		try {
+			const resp = await fetch("/api/admin/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					email: loginEmail.trim(),
+					password: loginPassword
+				})
+			});
+			const data = await resp.json().catch(() => ({}));
+			if (!resp.ok || !data.token) {
+				setAuthError(data.error || `Admin sign-in failed (HTTP ${resp.status}).`);
+				return;
+			}
+			setLoginPassword("");
+			setAdminSession(data.token, data.email || "kidezonewestyle1@gmail.com", "password");
+			showToast("Signed in to Hostinger Admin");
+		} catch {
+			setAuthError("Could not connect to admin backend server.");
+		} finally {
+			setAuthSubmitting(false);
+		}
+	};
 	const handleGoogleSignIn = async () => {
 		setAuthError(null);
 		setBackendAuthError(null);
@@ -272,7 +344,7 @@ var AdminPageInner = () => {
 		try {
 			const fbUser = await signInOwnerWithGoogle();
 			const token = await fbUser.getIdToken(true);
-			setAdminSession(token, getFirebaseUserEmail(fbUser) || "kidezonewestyle1@gmail.com");
+			setAdminSession(token, getFirebaseUserEmail(fbUser) || "kidezonewestyle1@gmail.com", "firebase");
 			showToast("Signed in as store owner");
 		} catch (err) {
 			setAuthError(err instanceof Error ? err.message : `Google sign-in failed. Please use ${OWNER_ADMIN_EMAIL}.`);
@@ -313,7 +385,7 @@ var AdminPageInner = () => {
 			const savedCf = data;
 			setCfSettings(savedCf);
 			setCfSecretInput("");
-			await savePublicStoreSettings({
+			if (isFirebaseOwner) await savePublicStoreSettings({
 				cashfreeEnabled: savedCf.enabled,
 				cashfreeEnv: savedCf.env,
 				facebookPixelEnabled: pixelSettings.enabled,
@@ -394,7 +466,7 @@ var AdminPageInner = () => {
 			}
 			const savedPx = data;
 			setPixelSettings(savedPx);
-			await savePublicStoreSettings({
+			if (isFirebaseOwner) await savePublicStoreSettings({
 				cashfreeEnabled: cfSettings.enabled,
 				cashfreeEnv: cfSettings.env,
 				facebookPixelEnabled: savedPx.enabled,
@@ -426,7 +498,7 @@ var AdminPageInner = () => {
 			if (resp.ok && data.order) {
 				const updatedOrder = data.order;
 				setNodeOrders((prev) => prev.map((o) => o.id === updatedOrder.id ? updatedOrder : o));
-				await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
+				if (isFirebaseOwner) await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
 				showToast("Order status updated live");
 			} else showToast(data.error || "Could not update order");
 		} catch {
@@ -445,7 +517,7 @@ var AdminPageInner = () => {
 			if (resp.ok && data.order) {
 				const updatedOrder = data.order;
 				setNodeOrders((prev) => prev.map((o) => o.id === updatedOrder.id ? updatedOrder : o));
-				await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
+				if (isFirebaseOwner) await syncAdminOrderToFirestore(updatedOrder).catch(() => {});
 				showToast(`Cashfree status: ${updatedOrder.paymentStatus}`);
 			} else showToast(data.error || "Could not sync Cashfree status");
 		} catch {
@@ -495,7 +567,7 @@ var AdminPageInner = () => {
 			if (resp.ok && data.product) {
 				const added = data.product;
 				setAdminProducts((prev) => [added, ...prev]);
-				await upsertFirestoreProduct(added).catch(() => {});
+				if (isFirebaseOwner) await upsertFirestoreProduct(added).catch(() => {});
 				setNewProdTitle("");
 				setNewProdImage("");
 				showToast("Product published live to storefront");
@@ -517,7 +589,7 @@ var AdminPageInner = () => {
 			if (resp.ok && data.product) {
 				const updated = data.product;
 				setAdminProducts((prev) => prev.map((p) => p.id === updated.id ? updated : p));
-				await upsertFirestoreProduct(updated).catch(() => {});
+				if (isFirebaseOwner) await upsertFirestoreProduct(updated).catch(() => {});
 				showToast("Product updated in real time");
 			} else showToast(data.error || "Update failed");
 		} finally {
@@ -566,23 +638,82 @@ var AdminPageInner = () => {
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 						className: "muted",
 						style: {
-							marginBottom: 20,
+							marginBottom: 18,
 							fontSize: 13.5
 						},
 						children: [
-							"Restricted to the store owner Google account (",
+							"Restricted to the store owner (",
 							OWNER_ADMIN_EMAIL,
 							"). Sign in to manage Cashfree keys, live orders, products, and Facebook Pixel."
 						]
+					}),
+					adminStatusInfo.dbError && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "kzx-msg error",
+						style: { marginBottom: 14 },
+						children: adminStatusInfo.dbError
 					}),
 					authError && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "kzx-msg error",
 						style: { marginBottom: 14 },
 						children: authError
 					}),
+					adminStatusInfo.passwordLoginEnabled && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
+						onSubmit: handlePasswordSignIn,
+						style: { marginBottom: 18 },
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "hz-field",
+								style: { marginBottom: 10 },
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "form-label",
+									htmlFor: "admEmail",
+									children: "Owner Email"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									id: "admEmail",
+									type: "email",
+									className: "form-control",
+									required: true,
+									value: loginEmail,
+									onChange: (e) => setLoginEmail(e.target.value)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "hz-field",
+								style: { marginBottom: 14 },
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "form-label",
+									htmlFor: "admPass",
+									children: "Owner Admin Password"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									id: "admPass",
+									type: "password",
+									className: "form-control",
+									placeholder: "Enter your /admin password",
+									required: true,
+									value: loginPassword,
+									onChange: (e) => setLoginPassword(e.target.value)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "submit",
+								className: "hz-btn hz-btn--block",
+								disabled: authSubmitting,
+								children: authSubmitting ? "Signing in…" : "Open Admin Panel"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								style: {
+									textAlign: "center",
+									margin: "12px 0",
+									fontSize: 12,
+									opacity: .65
+								},
+								children: "OR"
+							})
+						]
+					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
-						className: "hz-btn hz-btn--block",
+						className: adminStatusInfo.passwordLoginEnabled ? "hz-btn hz-btn--secondary hz-btn--block" : "hz-btn hz-btn--block",
 						disabled: authSubmitting,
 						onClick: handleGoogleSignIn,
 						children: authSubmitting ? "Signing in…" : "Sign in with Google"
@@ -613,6 +744,7 @@ var AdminPageInner = () => {
 			})
 		})
 	});
+	const isHostingerMysql = gatewayConfig.backend === "hostinger-mysql" || adminStatusInfo.backend === "hostinger-mysql";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("main", {
 		id: "main",
 		style: {
@@ -645,7 +777,13 @@ var AdminPageInner = () => {
 							margin: "4px 0 0",
 							fontSize: 13
 						},
-						children: ["Signed in as ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: adminEmail })]
+						children: [
+							"Signed in as ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: adminEmail }),
+							" ·",
+							" ",
+							isHostingerMysql ? "Connected to Hostinger MySQL (Real-Time Sync)" : "Connected to Live Backend"
+						]
 					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						style: {
 							display: "flex",

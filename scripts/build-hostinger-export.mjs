@@ -29,32 +29,34 @@ function sqlEscapeString(val) {
 
 function generateSqlDump(products) {
   const lines = [
-    '-- ============================================================================',
     '-- KidsZoon Hostinger MySQL / MariaDB Database Dump',
-    '-- Safe to import in Hostinger phpMyAdmin (utf8mb4).',
-    '-- Includes schema for store_settings, products, orders, chat_messages',
-    `-- and ${products.length} seeded catalog products.`,
-    '-- ============================================================================',
+    '-- Safe for Hostinger Import Data & phpMyAdmin (utf8mb4).',
+    '-- You can directly edit store_settings (Cashfree, Pixel, SMB UPI) and products in phpMyAdmin.',
     '',
     'SET NAMES utf8mb4;',
-    'SET time_zone = "+00:00";',
     '',
     'CREATE TABLE IF NOT EXISTS `store_settings` (',
     '  `id` TINYINT UNSIGNED NOT NULL DEFAULT 1 PRIMARY KEY,',
     "  `active_gateway` VARCHAR(32) NOT NULL DEFAULT 'cashfree',",
     '  `cashfree_enabled` TINYINT(1) NOT NULL DEFAULT 1,',
     "  `cashfree_app_id` VARCHAR(255) NOT NULL DEFAULT '',",
+    "  `cashfree_secret_key` VARCHAR(255) NOT NULL DEFAULT '',",
     "  `cashfree_secret_enc` VARCHAR(1024) NOT NULL DEFAULT '',",
     "  `cashfree_env` VARCHAR(16) NOT NULL DEFAULT 'production',",
     '  `cashfree_last_verified_at` DATETIME NULL DEFAULT NULL,',
     "  `cashfree_last_verify_status` VARCHAR(64) NOT NULL DEFAULT '',",
+    '  `smbupi_enabled` TINYINT(1) NOT NULL DEFAULT 0,',
+    "  `smbupi_api_key` VARCHAR(255) NOT NULL DEFAULT '',",
+    "  `smbupi_api_secret` VARCHAR(255) NOT NULL DEFAULT '',",
     '  `facebook_pixel_enabled` TINYINT(1) NOT NULL DEFAULT 1,',
     "  `facebook_pixel_id` VARCHAR(32) NOT NULL DEFAULT '',",
+    "  `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '',",
     '  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
     ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;',
     '',
-    'INSERT IGNORE INTO `store_settings` (`id`, `active_gateway`, `cashfree_enabled`, `cashfree_env`, `facebook_pixel_enabled`)',
-    "VALUES (1, 'cashfree', 1, 'production', 1);",
+    'INSERT INTO `store_settings` (`id`, `active_gateway`, `cashfree_enabled`, `cashfree_app_id`, `cashfree_secret_key`, `cashfree_env`, `smbupi_enabled`, `facebook_pixel_enabled`, `facebook_pixel_id`)',
+    "VALUES (1, 'cashfree', 1, '', '', 'production', 0, 1, '')",
+    'ON DUPLICATE KEY UPDATE `id` = `id`;',
     '',
     'CREATE TABLE IF NOT EXISTS `products` (',
     '  `id` VARCHAR(80) NOT NULL PRIMARY KEY,',
@@ -111,32 +113,27 @@ function generateSqlDump(products) {
     '',
   ];
 
-  const CHUNK_SIZE = 10;
-  for (let i = 0; i < products.length; i += CHUNK_SIZE) {
-    const chunk = products.slice(i, i + CHUNK_SIZE);
-    lines.push(
-      'INSERT IGNORE INTO `products` (`id`, `title`, `category`, `category_label`, `price`, `mrp`, `images_json`, `payload_json`, `on_home`, `home_order`, `cat_order`, `hidden`, `is_custom`) VALUES'
-    );
-    const tuples = chunk.map((p) => {
-      const id = String(p.id || '').slice(0, 80);
-      const title = String(p.title || 'KidsZoon Outfit').slice(0, 255);
-      const category = String(p.category || 'shirt-short').slice(0, 64);
-      const categoryLabel = String(p.categoryLabel || 'Shirt & Short').slice(0, 64);
-      const price = Math.max(0, Math.round(Number(p.price || 0)));
-      const mrp = Math.max(price, Math.round(Number(p.mrp || price)));
-      const imagesJson = JSON.stringify(Array.isArray(p.images) ? p.images : []);
-      const payloadJson = JSON.stringify(p);
-      const onHome = p.onHome ? 1 : 0;
-      const homeOrder = Math.round(Number(p.homeOrder || 0));
-      const catOrder = Math.round(Number(p.catOrder || 0));
-      const hidden = p.hidden ? 1 : 0;
-      const isCustom = p.isCustom ? 1 : 0;
+  // Use 1 row per INSERT so statements stay compact (~2-3 KB) for every MySQL importer
+  for (const p of products) {
+    const id = String(p.id || '').slice(0, 80);
+    const title = String(p.title || 'KidsZoon Outfit').slice(0, 255);
+    const category = String(p.category || 'shirt-short').slice(0, 64);
+    const categoryLabel = String(p.categoryLabel || 'Shirt & Short').slice(0, 64);
+    const price = Math.max(0, Math.round(Number(p.price || 0)));
+    const mrp = Math.max(price, Math.round(Number(p.mrp || price)));
+    const imagesJson = JSON.stringify(Array.isArray(p.images) ? p.images : []);
+    const payloadJson = JSON.stringify(p);
+    const onHome = p.onHome ? 1 : 0;
+    const homeOrder = Math.round(Number(p.homeOrder || 0));
+    const catOrder = Math.round(Number(p.catOrder || 0));
+    const hidden = p.hidden ? 1 : 0;
+    const isCustom = p.isCustom ? 1 : 0;
 
-      return `(${sqlEscapeString(id)}, ${sqlEscapeString(title)}, ${sqlEscapeString(category)}, ${sqlEscapeString(categoryLabel)}, ${price}, ${mrp}, ${sqlEscapeString(imagesJson)}, ${sqlEscapeString(payloadJson)}, ${onHome}, ${homeOrder}, ${catOrder}, ${hidden}, ${isCustom})`;
-    });
-    lines.push(tuples.join(',\n') + ';');
-    lines.push('');
+    lines.push(
+      `INSERT IGNORE INTO \`products\` (\`id\`, \`title\`, \`category\`, \`category_label\`, \`price\`, \`mrp\`, \`images_json\`, \`payload_json\`, \`on_home\`, \`home_order\`, \`cat_order\`, \`hidden\`, \`is_custom\`) VALUES (${sqlEscapeString(id)}, ${sqlEscapeString(title)}, ${sqlEscapeString(category)}, ${sqlEscapeString(categoryLabel)}, ${price}, ${mrp}, ${sqlEscapeString(imagesJson)}, ${sqlEscapeString(payloadJson)}, ${onHome}, ${homeOrder}, ${catOrder}, ${hidden}, ${isCustom});`
+    );
   }
+  lines.push('');
 
   return lines.join('\n');
 }

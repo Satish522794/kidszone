@@ -1,4 +1,4 @@
-import { _ as require_react, n as require_jsx_runtime, v as __toESM } from "./index-DOugcV7R.js";
+import { _ as require_react, n as require_jsx_runtime, v as __toESM } from "./index-3MAwYr28.js";
 // src/components/HostingerExportPanel.tsx
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_jsx_runtime = require_jsx_runtime();
@@ -31,6 +31,7 @@ var HostingerExportPanel = ({ adminToken, defaultCashfreeAppId = "", defaultCash
 	const [hxCfSecret, setHxCfSecret] = (0, import_react.useState)("");
 	const [hxCfEnv, setHxCfEnv] = (0, import_react.useState)(defaultCashfreeEnv);
 	const [hxPixelId, setHxPixelId] = (0, import_react.useState)("");
+	const [hxAdminPass, setHxAdminPass] = (0, import_react.useState)("");
 	(0, import_react.useEffect)(() => {
 		setHxCfEnv(defaultCashfreeEnv);
 	}, [defaultCashfreeEnv]);
@@ -111,7 +112,8 @@ var HostingerExportPanel = ({ adminToken, defaultCashfreeAppId = "", defaultCash
 					cashfreeAppId: hxCfAppId.trim() || defaultCashfreeAppId,
 					cashfreeSecretKey: hxCfSecret.trim(),
 					cashfreeEnv: hxCfEnv,
-					facebookPixelId: hxPixelId.trim() || defaultPixelId
+					facebookPixelId: hxPixelId.trim() || defaultPixelId,
+					adminPassword: hxAdminPass
 				})
 			});
 			const data = await resp.json().catch(() => ({}));
@@ -508,6 +510,23 @@ var HostingerExportPanel = ({ adminToken, defaultCashfreeAppId = "", defaultCash
 									placeholder: defaultPixelId || "e.g. 1146580841571722",
 									value: hxPixelId,
 									onChange: (e) => setHxPixelId(e.target.value.replace(/[^\d]/g, ""))
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "hz-field",
+								style: { margin: 0 },
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "form-label",
+									htmlFor: "hxAdminPass",
+									children: "Owner /admin Password (Recommended)"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									id: "hxAdminPass",
+									type: "password",
+									minLength: 6,
+									className: "form-control",
+									placeholder: "Min 6 chars — opens /admin directly on Hostinger",
+									value: hxAdminPass,
+									onChange: (e) => setHxAdminPass(e.target.value)
 								})]
 							})
 						]

@@ -38,4 +38,7 @@ STEP 5: Enable Owner Google Sign-In on Your Hostinger Domain (/admin)
 
 Notes:
 - Real-time features (live payment verification, live orders, live customer chat, live products, live Pixel updates) work automatically over Hostinger MySQL + real-time sync.
+- Direct Database Updates (phpMyAdmin): You can also edit Cashfree (`cashfree_app_id`, `cashfree_secret_key`, `cashfree_env`, `cashfree_enabled`), Facebook Pixel (`facebook_pixel_enabled`, `facebook_pixel_id`), SMB UPI, or `products` rows directly in phpMyAdmin and changes go live on the storefront within seconds.
+- Tip: Always use Hostinger's `Enter phpMyAdmin -> Import` tab to import `kidszoon_database.sql` for the cleanest import experience.
 - Make sure PHP version in Hostinger hPanel -> Advanced -> PHP Configuration is 8.1 or 8.2+ with `pdo_mysql`, `curl`, and `openssl` enabled (enabled by default on Hostinger).
+

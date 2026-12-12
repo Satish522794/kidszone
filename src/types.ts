@@ -130,6 +130,7 @@ export interface PublicGatewayConfig {
   cashfreeEnv: 'sandbox' | 'production';
   facebookPixelEnabled: boolean;
   facebookPixelId: string;
+  backend?: string;
 }
 
 export interface AdminCashfreeSettings {

@@ -168,6 +168,79 @@ function base64UrlDecode(string $str): string
     return $decoded === false ? '' : $decoded;
 }
 
+function base64UrlEncode(string $bin): string
+{
+    return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+}
+
+function signAdminSessionToken(string $email, array $cfg): string
+{
+    $payload = json_encode([
+        'email' => strtolower(trim($email)),
+        'role' => 'owner',
+        'exp' => time() + 43200,
+    ], JSON_UNESCAPED_SLASHES);
+    $payloadB64 = base64UrlEncode((string)$payload);
+    $sig = hash_hmac('sha256', $payloadB64, getEncKeyBytes($cfg), true);
+    return 'kzadm.v1.' . $payloadB64 . '.' . base64UrlEncode($sig);
+}
+
+function verifyAdminSessionToken(string $token, array $cfg): ?array
+{
+    $parts = explode('.', $token);
+    if (count($parts) !== 4 || $parts[0] !== 'kzadm' || $parts[1] !== 'v1') {
+        return null;
+    }
+    [$p0, $p1, $payloadB64, $sigB64] = $parts;
+    $sig = base64UrlDecode($sigB64);
+    if ($sig === '') {
+        return null;
+    }
+    $expected = hash_hmac('sha256', $payloadB64, getEncKeyBytes($cfg), true);
+    if (!hash_equals($expected, $sig)) {
+        return null;
+    }
+    $payload = json_decode(base64UrlDecode($payloadB64), true);
+    if (!is_array($payload)) {
+        return null;
+    }
+    $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
+    $email = strtolower(trim((string)($payload['email'] ?? '')));
+    if (($payload['role'] ?? '') !== 'owner' || $email === '' || !hash_equals($ownerEmail, $email)) {
+        return null;
+    }
+    if (!isset($payload['exp']) || (int)$payload['exp'] <= time()) {
+        return null;
+    }
+    return ['email' => $email, 'authMode' => 'password'];
+}
+
+function verifyAdminPasswordHash(string $password, string $storedHash): bool
+{
+    $stored = trim($storedHash);
+    if ($password === '' || $stored === '') {
+        return false;
+    }
+    if (strpos($stored, 'pbkdf2$sha256$') === 0) {
+        $parts = explode('$', $stored);
+        if (count($parts) !== 5) {
+            return false;
+        }
+        $iters = max(1000, min(500000, (int)$parts[2]));
+        $salt = @hex2bin($parts[3]);
+        $expectedHex = strtolower($parts[4]);
+        if ($salt === false || $expectedHex === '') {
+            return false;
+        }
+        $derivedHex = strtolower(hash_pbkdf2('sha256', $password, $salt, $iters, (int)(strlen($expectedHex) / 2) ?: 32, false));
+        return hash_equals($expectedHex, $derivedHex);
+    }
+    if (strpos($stored, '$2y$') === 0 || strpos($stored, '$2a$') === 0 || strpos($stored, '$2b$') === 0 || strpos($stored, '$argon2') === 0) {
+        return password_verify($password, $stored);
+    }
+    return false;
+}
+
 function getAuthorizationHeader(): string
 {
     $candidates = [
@@ -228,67 +301,95 @@ function getGooglePublicCerts(bool $forceRefresh = false): array
     return $certs;
 }
 
+function verifyTokenViaIdentityToolkit(string $token, array $cfg): ?array
+{
+    $apiKey = trim((string)($cfg['FIREBASE_WEB_API_KEY'] ?? ''));
+    $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
+    if ($apiKey === '' || $token === '') {
+        return null;
+    }
+    $ch = curl_init('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' . rawurlencode($apiKey));
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST => true,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS => json_encode(['idToken' => $token]),
+        CURLOPT_TIMEOUT => 6,
+    ]);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($status !== 200 || !is_string($body)) {
+        return null;
+    }
+    $json = json_decode($body, true);
+    $user = $json['users'][0] ?? null;
+    if (!is_array($user)) {
+        return null;
+    }
+    $email = strtolower(trim((string)($user['email'] ?? '')));
+    if ($email === '' || !hash_equals($ownerEmail, $email)) {
+        return null;
+    }
+    if (empty($user['emailVerified'])) {
+        return null;
+    }
+    return ['email' => $email, 'authMode' => 'firebase'];
+}
+
 function verifyAdminToken(string $token, array $cfg): ?array
 {
+    if ($token === '') {
+        return null;
+    }
+    if (strpos($token, 'kzadm.v1.') === 0) {
+        return verifyAdminSessionToken($token, $cfg);
+    }
+
     $projectId = trim((string)($cfg['FIREBASE_PROJECT_ID'] ?? ''));
     $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
-    if ($token === '' || $projectId === '') {
+    if ($projectId === '') {
         return null;
     }
 
     $parts = explode('.', $token);
-    if (count($parts) !== 3) {
-        return null;
-    }
-    [$headerB64, $payloadB64, $sigB64] = $parts;
-    $header = json_decode(base64UrlDecode($headerB64), true);
-    $payload = json_decode(base64UrlDecode($payloadB64), true);
-    $sig = base64UrlDecode($sigB64);
+    if (count($parts) === 3) {
+        [$headerB64, $payloadB64, $sigB64] = $parts;
+        $header = json_decode(base64UrlDecode($headerB64), true);
+        $payload = json_decode(base64UrlDecode($payloadB64), true);
+        $sig = base64UrlDecode($sigB64);
 
-    if (!is_array($header) || !is_array($payload) || $sig === '') {
-        return null;
-    }
-    if (($header['alg'] ?? '') !== 'RS256' || empty($header['kid'])) {
-        return null;
-    }
-
-    $now = time();
-    if (
-        ($payload['aud'] ?? '') !== $projectId ||
-        ($payload['iss'] ?? '') !== "https://securetoken.google.com/{$projectId}" ||
-        empty($payload['sub']) ||
-        !isset($payload['exp']) ||
-        ((int)$payload['exp'] + 120) <= $now
-    ) {
-        return null;
-    }
-
-    $email = strtolower(trim((string)($payload['email'] ?? '')));
-    $isGoogleProvider = (($payload['firebase']['sign_in_provider'] ?? '') === 'google.com');
-    if ((empty($payload['email_verified']) && !$isGoogleProvider) || $email === '' || !hash_equals($ownerEmail, $email)) {
-        return null;
-    }
-
-    $certs = getGooglePublicCerts(false);
-    $certPem = $certs[(string)$header['kid']] ?? '';
-    if (!is_string($certPem) || $certPem === '') {
-        $certs = getGooglePublicCerts(true);
-        $certPem = $certs[(string)$header['kid']] ?? '';
-    }
-    if (!is_string($certPem) || $certPem === '') {
-        return null;
+        if (is_array($header) && is_array($payload) && $sig !== '' && ($header['alg'] ?? '') === 'RS256' && !empty($header['kid'])) {
+            $now = time();
+            $email = strtolower(trim((string)($payload['email'] ?? '')));
+            $isGoogleProvider = (($payload['firebase']['sign_in_provider'] ?? '') === 'google.com');
+            if (
+                ($payload['aud'] ?? '') === $projectId &&
+                ($payload['iss'] ?? '') === "https://securetoken.google.com/{$projectId}" &&
+                !empty($payload['sub']) &&
+                isset($payload['exp']) &&
+                ((int)$payload['exp'] + 120) > $now &&
+                (!empty($payload['email_verified']) || $isGoogleProvider) &&
+                $email !== '' &&
+                hash_equals($ownerEmail, $email)
+            ) {
+                $certs = getGooglePublicCerts(false);
+                $certPem = $certs[(string)$header['kid']] ?? '';
+                if (!is_string($certPem) || $certPem === '') {
+                    $certs = getGooglePublicCerts(true);
+                    $certPem = $certs[(string)$header['kid']] ?? '';
+                }
+                if (is_string($certPem) && $certPem !== '') {
+                    $pubKey = openssl_pkey_get_public($certPem);
+                    if ($pubKey !== false && openssl_verify("{$headerB64}.{$payloadB64}", $sig, $pubKey, OPENSSL_ALGO_SHA256) === 1) {
+                        return ['email' => $email, 'authMode' => 'firebase'];
+                    }
+                }
+            }
+        }
     }
 
-    $pubKey = openssl_pkey_get_public($certPem);
-    if ($pubKey === false) {
-        return null;
-    }
-    $ok = openssl_verify("{$headerB64}.{$payloadB64}", $sig, $pubKey, OPENSSL_ALGO_SHA256);
-    if ($ok !== 1) {
-        return null;
-    }
-
-    return ['email' => $email];
+    return verifyTokenViaIdentityToolkit($token, $cfg);
 }
 
 function requireAdmin(array $cfg): array
@@ -310,12 +411,121 @@ function requireAdmin(array $cfg): array
     return $verified;
 }
 
+function ensureDatabaseSchema(PDO $pdo): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `store_settings` (
+              `id` TINYINT UNSIGNED NOT NULL DEFAULT 1 PRIMARY KEY,
+              `active_gateway` VARCHAR(32) NOT NULL DEFAULT 'cashfree',
+              `cashfree_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+              `cashfree_app_id` VARCHAR(255) NOT NULL DEFAULT '',
+              `cashfree_secret_key` VARCHAR(255) NOT NULL DEFAULT '',
+              `cashfree_secret_enc` VARCHAR(1024) NOT NULL DEFAULT '',
+              `cashfree_env` VARCHAR(16) NOT NULL DEFAULT 'production',
+              `cashfree_last_verified_at` DATETIME NULL DEFAULT NULL,
+              `cashfree_last_verify_status` VARCHAR(64) NOT NULL DEFAULT '',
+              `smbupi_enabled` TINYINT(1) NOT NULL DEFAULT 0,
+              `smbupi_api_key` VARCHAR(255) NOT NULL DEFAULT '',
+              `smbupi_api_secret` VARCHAR(255) NOT NULL DEFAULT '',
+              `facebook_pixel_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+              `facebook_pixel_id` VARCHAR(32) NOT NULL DEFAULT '',
+              `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '',
+              `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `products` (
+              `id` VARCHAR(80) NOT NULL PRIMARY KEY,
+              `title` VARCHAR(255) NOT NULL,
+              `category` VARCHAR(64) NOT NULL DEFAULT 'shirt-short',
+              `category_label` VARCHAR(64) NOT NULL DEFAULT 'Shirt & Short',
+              `price` INT NOT NULL DEFAULT 0,
+              `mrp` INT NOT NULL DEFAULT 0,
+              `images_json` LONGTEXT NULL,
+              `payload_json` LONGTEXT NULL,
+              `on_home` TINYINT(1) NOT NULL DEFAULT 0,
+              `home_order` INT NOT NULL DEFAULT 0,
+              `cat_order` INT NOT NULL DEFAULT 0,
+              `hidden` TINYINT(1) NOT NULL DEFAULT 0,
+              `is_custom` TINYINT(1) NOT NULL DEFAULT 0,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              KEY `idx_hidden_sort` (`hidden`, `is_custom`, `cat_order`, `home_order`),
+              KEY `idx_category` (`category`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `orders` (
+              `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+              `order_ref` VARCHAR(64) NOT NULL,
+              `order_date` VARCHAR(32) NOT NULL DEFAULT '',
+              `status` VARCHAR(128) NOT NULL DEFAULT 'Awaiting Cashfree Payment',
+              `payment_status` VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+              `payment_gateway` VARCHAR(16) NOT NULL DEFAULT 'cashfree',
+              `cf_order_id` VARCHAR(128) NOT NULL DEFAULT '',
+              `utr` VARCHAR(128) NOT NULL DEFAULT '',
+              `items_json` LONGTEXT NULL,
+              `subtotal` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `discount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `total` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `customer_mobile` VARCHAR(20) NOT NULL DEFAULT '',
+              `address_json` TEXT NULL,
+              `payment_method` VARCHAR(32) NOT NULL DEFAULT 'Cashfree',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              UNIQUE KEY `uniq_order_ref` (`order_ref`),
+              KEY `idx_mobile_created` (`customer_mobile`, `created_at`),
+              KEY `idx_payment_created` (`payment_status`, `created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `chat_messages` (
+              `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+              `phone` VARCHAR(20) NOT NULL,
+              `customer_name` VARCHAR(80) NOT NULL DEFAULT 'Shopper',
+              `sender` VARCHAR(16) NOT NULL DEFAULT 'customer',
+              `body` TEXT NULL,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              KEY `idx_phone_created` (`phone`, `created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+
+        $cols = $pdo->query('SHOW COLUMNS FROM `store_settings`')->fetchAll(PDO::FETCH_COLUMN);
+        $colSet = array_flip(is_array($cols) ? $cols : []);
+        if (!isset($colSet['cashfree_secret_key'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `cashfree_secret_key` VARCHAR(255) NOT NULL DEFAULT '' AFTER `cashfree_app_id`");
+        }
+        if (!isset($colSet['smbupi_enabled'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `smbupi_enabled` TINYINT(1) NOT NULL DEFAULT 0 AFTER `cashfree_last_verify_status`");
+        }
+        if (!isset($colSet['smbupi_api_key'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `smbupi_api_key` VARCHAR(255) NOT NULL DEFAULT '' AFTER `smbupi_enabled`");
+        }
+        if (!isset($colSet['smbupi_api_secret'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `smbupi_api_secret` VARCHAR(255) NOT NULL DEFAULT '' AFTER `smbupi_api_key`");
+        }
+        if (!isset($colSet['admin_pass_hash'])) {
+            $pdo->exec("ALTER TABLE `store_settings` ADD COLUMN `admin_pass_hash` VARCHAR(255) NOT NULL DEFAULT '' AFTER `facebook_pixel_id`");
+        }
+    } catch (Throwable $e) {
+        // Ignore schema migration errors if DB permissions are restricted; queries below will report cleanly
+    }
+}
+
 function getSettingsRow(PDO $pdo): array
 {
+    ensureDatabaseSchema($pdo);
     $stmt = $pdo->query('SELECT * FROM store_settings WHERE id = 1 LIMIT 1');
     $row = $stmt->fetch();
     if (!$row) {
-        $pdo->exec("INSERT IGNORE INTO store_settings (id, active_gateway, cashfree_enabled, cashfree_env) VALUES (1, 'cashfree', 1, 'production')");
+        $pdo->exec("INSERT IGNORE INTO store_settings (id, active_gateway, cashfree_enabled, cashfree_env, facebook_pixel_enabled) VALUES (1, 'cashfree', 1, 'production', 1)");
         $stmt = $pdo->query('SELECT * FROM store_settings WHERE id = 1 LIMIT 1');
         $row = $stmt->fetch() ?: [];
     }
@@ -326,7 +536,18 @@ function getEffectiveCashfree(PDO $pdo, array $cfg): array
 {
     $row = getSettingsRow($pdo);
     $dbAppId = trim((string)($row['cashfree_app_id'] ?? ''));
-    $dbSecret = decryptSecret((string)($row['cashfree_secret_enc'] ?? ''), $cfg);
+    $dbPlainSecret = trim((string)($row['cashfree_secret_key'] ?? ''));
+    $rawEnc = trim((string)($row['cashfree_secret_enc'] ?? ''));
+    $dbSecret = '';
+    if ($dbPlainSecret !== '') {
+        $dbSecret = $dbPlainSecret;
+    } elseif ($rawEnc !== '') {
+        $dbSecret = decryptSecret($rawEnc, $cfg);
+        // Also allow pasting a raw Cashfree key directly into cashfree_secret_enc via phpMyAdmin
+        if ($dbSecret === '' && !preg_match('/^[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/i', $rawEnc)) {
+            $dbSecret = $rawEnc;
+        }
+    }
     $envAppId = trim((string)($cfg['CASHFREE_APP_ID'] ?? ''));
     $envSecret = trim((string)($cfg['CASHFREE_SECRET_KEY'] ?? ''));
 
@@ -356,14 +577,21 @@ function getEffectiveCashfree(PDO $pdo, array $cfg): array
     ];
 }
 
-function getEffectiveSmbUpi(array $cfg): array
+function getEffectiveSmbUpi(PDO $pdo, array $cfg): array
 {
-    $apiKey = trim((string)($cfg['SMBUPI_API_KEY'] ?? ''));
-    $apiSecret = trim((string)($cfg['SMBUPI_API_SECRET'] ?? ''));
+    $row = getSettingsRow($pdo);
+    $dbKey = trim((string)($row['smbupi_api_key'] ?? ''));
+    $dbSecret = trim((string)($row['smbupi_api_secret'] ?? ''));
+    $dbEnabled = isset($row['smbupi_enabled']) ? ((int)$row['smbupi_enabled'] === 1) : null;
+
+    $apiKey = $dbKey !== '' ? $dbKey : trim((string)($cfg['SMBUPI_API_KEY'] ?? ''));
+    $apiSecret = $dbSecret !== '' ? $dbSecret : trim((string)($cfg['SMBUPI_API_SECRET'] ?? ''));
     $webhookSecret = trim((string)($cfg['SMBUPI_WEBHOOK_SECRET'] ?? '')) ?: $apiSecret;
     $configured = $apiKey !== '' && $apiSecret !== '';
+    $enabled = $configured && ($dbKey !== '' ? ($dbEnabled !== false) : ($dbEnabled === null ? true : $dbEnabled));
+
     return [
-        'enabled' => $configured,
+        'enabled' => $enabled,
         'configured' => $configured,
         'apiKey' => $apiKey,
         'apiSecret' => $apiSecret,
@@ -394,13 +622,21 @@ function getEffectivePixel(PDO $pdo, array $cfg): array
 
 function getPublicGatewayPayload(PDO $pdo, array $cfg): array
 {
+    $row = getSettingsRow($pdo);
     $cf = getEffectiveCashfree($pdo, $cfg);
-    $smb = getEffectiveSmbUpi($cfg);
+    $smb = getEffectiveSmbUpi($pdo, $cfg);
     $px = getEffectivePixel($pdo, $cfg);
 
-    $active = ($cf['enabled'] && $cf['configured'])
-        ? 'cashfree'
-        : (($smb['enabled'] && $smb['configured']) ? 'smbupi' : 'cashfree');
+    $pref = strtolower(trim((string)($row['active_gateway'] ?? 'cashfree')));
+    if ($pref === 'smbupi' && $smb['enabled'] && $smb['configured']) {
+        $active = 'smbupi';
+    } elseif ($cf['enabled'] && $cf['configured']) {
+        $active = 'cashfree';
+    } elseif ($smb['enabled'] && $smb['configured']) {
+        $active = 'smbupi';
+    } else {
+        $active = 'cashfree';
+    }
 
     return [
         'activeGateway' => $active,
@@ -411,6 +647,7 @@ function getPublicGatewayPayload(PDO $pdo, array $cfg): array
         'cashfreeEnv' => $cf['env'],
         'facebookPixelEnabled' => $px['enabled'] && $px['pixelId'] !== '',
         'facebookPixelId' => $px['enabled'] ? $px['pixelId'] : '',
+        'backend' => 'hostinger-mysql',
     ];
 }
 
@@ -498,9 +735,9 @@ function cashfreeRedirectUrl(array $data): string
     return '';
 }
 
-function smbupiRequest(array $cfg, string $apiPath, array $payload): array
+function smbupiRequest(PDO $pdo, array $cfg, string $apiPath, array $payload): array
 {
-    $smb = getEffectiveSmbUpi($cfg);
+    $smb = getEffectiveSmbUpi($pdo, $cfg);
     if (!$smb['configured']) {
         return ['ok' => false, 'status' => 503, 'message' => 'SMB UPI credentials are not configured.', 'data' => []];
     }
@@ -540,12 +777,12 @@ function smbupiRequest(array $cfg, string $apiPath, array $payload): array
     return ['ok' => true, 'status' => $status, 'message' => (string)($json['message'] ?? ''), 'data' => $json];
 }
 
-function verifySmbUpiOrder(array $cfg, string $orderId, ?float $expectedAmount = null): array
+function verifySmbUpiOrder(PDO $pdo, array $cfg, string $orderId, ?float $expectedAmount = null): array
 {
     if (!validOrderId($orderId)) {
         return ['status' => 'INVALID'];
     }
-    $resp = smbupiRequest($cfg, '/check-status', ['order_id' => $orderId]);
+    $resp = smbupiRequest($pdo, $cfg, '/check-status', ['order_id' => $orderId]);
     if (!$resp['ok']) {
         return ['status' => 'UNKNOWN'];
     }
@@ -601,23 +838,48 @@ function rowToProduct(array $row, bool $summary = false): array
     if (!is_array($payload)) {
         $payload = [];
     }
-    $images = json_decode((string)($row['images_json'] ?? '[]'), true);
+    $rawImages = trim((string)($row['images_json'] ?? ''));
+    $images = json_decode($rawImages !== '' ? $rawImages : '[]', true);
     if (!is_array($images)) {
-        $images = [];
+        // Also support pasting a single plain URL or comma-separated URLs directly in phpMyAdmin
+        if ($rawImages !== '' && (strpos($rawImages, '/') === 0 || stripos($rawImages, 'http') === 0)) {
+            $images = array_values(array_filter(array_map('trim', explode(',', $rawImages))));
+        } else {
+            $images = [];
+        }
     }
+    if (count($images) === 0 && !empty($payload['images']) && is_array($payload['images'])) {
+        $images = $payload['images'];
+    }
+
+    $cat = (string)($row['category'] ?? 'shirt-short');
+    $catMap = [
+        'shirt-short' => 'Shirt & Short',
+        'boys-sets' => 'boys-sets',
+        'hoodie-set' => 'Hoodie Set',
+        'girls-set' => 'girls-set',
+    ];
+    $catLabel = trim((string)($row['category_label'] ?? ''));
+    if ($catLabel === '') {
+        $catLabel = $catMap[$cat] ?? 'Shirt & Short';
+    }
+
     $base = [
         'id' => (string)$row['id'],
         'title' => (string)$row['title'],
         'price' => (int)$row['price'],
-        'mrp' => (int)$row['mrp'],
-        'category' => (string)$row['category'],
-        'categoryLabel' => (string)$row['category_label'],
+        'mrp' => max((int)$row['price'], (int)$row['mrp']),
+        'category' => $cat,
+        'categoryLabel' => $catLabel,
         'catOrder' => (int)$row['cat_order'],
         'onHome' => (bool)((int)$row['on_home']),
         'homeOrder' => (int)$row['home_order'],
         'images' => $summary ? array_slice($images, 0, 2) : $images,
         'rating' => (float)($payload['rating'] ?? 4.9),
         'reviewCount' => (int)($payload['reviewCount'] ?? 18),
+        'sizes' => !empty($payload['sizes']) && is_array($payload['sizes'])
+            ? $payload['sizes']
+            : ['1-2 Years', '2-3 Years', '3-4 Years', '4-5 Years', '5-6 Years', '6-7 Years', '7-8 Years'],
         'hidden' => (bool)((int)$row['hidden']),
         'isCustom' => (bool)((int)$row['is_custom']),
     ];
@@ -685,6 +947,7 @@ $route = '/' . ltrim($route, '/');
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 
 $pdo = getDb($cfg);
+ensureDatabaseSchema($pdo);
 
 // 1. Public Payment Config
 if ($method === 'GET' && $route === '/payments/config') {
@@ -715,7 +978,7 @@ if ($method === 'GET' && preg_match('#^/products/([a-zA-Z0-9_-]{1,80})$#', $rout
 if ($method === 'POST' && $route === '/checkout/create-order') {
     $body = getJsonBody();
     $cf = getEffectiveCashfree($pdo, $cfg);
-    $smb = getEffectiveSmbUpi($cfg);
+    $smb = getEffectiveSmbUpi($pdo, $cfg);
 
     $requestedGw = ($body['gateway'] ?? '') === 'cashfree'
         ? 'cashfree'
@@ -921,7 +1184,7 @@ if ($method === 'POST' && $route === '/checkout/create-order') {
     ]);
 
     if ($selectedGw === 'smbupi') {
-        $smbRes = smbupiRequest($cfg, '/create-order', [
+        $smbRes = smbupiRequest($pdo, $cfg, '/create-order', [
             'order_id' => $orderRef,
             'amount' => $total,
             'customer_name' => $customerName,
@@ -1038,7 +1301,7 @@ if ($method === 'POST' && ($route === '/payments/verify' || $route === '/payment
 
     $gw = (string)$orderRow['payment_gateway'];
     if ($gw === 'smbupi') {
-        $smbRes = verifySmbUpiOrder($cfg, $orderRef, (float)$orderRow['total']);
+        $smbRes = verifySmbUpiOrder($pdo, $cfg, $orderRef, (float)$orderRow['total']);
         if ($smbRes['status'] === 'UNKNOWN' || $smbRes['status'] === 'INVALID') {
             sendJson(502, ['error' => 'Unable to verify payment status with SMB UPI.', 'order' => rowToOrder($orderRow)]);
         }
@@ -1094,7 +1357,7 @@ if ($method === 'POST' && $route === '/payments/cashfree/webhook') {
 
 // 7. SMB UPI Webhook
 if ($method === 'POST' && ($route === '/payments/smbupi/webhook' || $route === '/webhooks/pay-on-gateway')) {
-    $smb = getEffectiveSmbUpi($cfg);
+    $smb = getEffectiveSmbUpi($pdo, $cfg);
     $secrets = array_values(array_unique(array_filter([$smb['webhookSecret'], $smb['apiSecret']])));
     if (!$smb['configured'] || count($secrets) === 0) {
         sendJson(503, ['status' => 'error', 'ok' => false]);
@@ -1129,7 +1392,7 @@ if ($method === 'POST' && ($route === '/payments/smbupi/webhook' || $route === '
         $stmt->execute([$orderRef]);
         $orderRow = $stmt->fetch();
         if ($orderRow) {
-            $smbRes = verifySmbUpiOrder($cfg, $orderRef, (float)$orderRow['total']);
+            $smbRes = verifySmbUpiOrder($pdo, $cfg, $orderRef, (float)$orderRow['total']);
             if ($smbRes['status'] !== 'UNKNOWN' && $smbRes['status'] !== 'INVALID') {
                 applyPaymentStatusToOrder($pdo, $orderRow, $smbRes['status'], $smbRes['utr'] ?? null);
             }
@@ -1206,7 +1469,11 @@ if ($method === 'GET' && $route === '/chat/messages') {
     }
     $stmt = $pdo->prepare('SELECT id, phone, customer_name AS customerName, sender, body, created_at AS createdAt FROM chat_messages WHERE phone = ? ORDER BY created_at ASC LIMIT 200');
     $stmt->execute([$phone]);
-    sendJson(200, ['messages' => $stmt->fetchAll()]);
+    $msgs = array_map(function ($m) {
+        $m['createdAt'] = gmdate('c', strtotime((string)$m['createdAt']) ?: time());
+        return $m;
+    }, $stmt->fetchAll());
+    sendJson(200, ['messages' => $msgs]);
 }
 
 if ($method === 'POST' && $route === '/chat/send') {
@@ -1234,7 +1501,61 @@ if ($method === 'POST' && $route === '/chat/send') {
 
 // 11. Owner-Only Admin APIs
 if ($method === 'GET' && $route === '/admin/status') {
-    sendJson(200, ['configured' => true, 'ownerOnly' => true]);
+    $row = getSettingsRow($pdo);
+    $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
+    $storedHash = trim((string)($row['admin_pass_hash'] ?? '')) ?: trim((string)($cfg['ADMIN_PASS_HASH'] ?? ''));
+    sendJson(200, [
+        'configured' => true,
+        'ownerOnly' => true,
+        'passwordLoginEnabled' => $storedHash !== '',
+        'backend' => 'hostinger-mysql',
+        'dbConnected' => true,
+        'ownerEmail' => $ownerEmail,
+    ]);
+}
+
+if ($method === 'POST' && $route === '/admin/login') {
+    $ip = preg_replace('/[^a-zA-Z0-9._-]/', '_', (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+    $rlFile = rtrim(sys_get_temp_dir(), '/\\') . '/kz_adm_rl_' . sha1($ip) . '.json';
+    $now = time();
+    $attempts = [];
+    if (is_file($rlFile)) {
+        $rawRl = @file_get_contents($rlFile);
+        $parsedRl = $rawRl ? json_decode($rawRl, true) : null;
+        if (is_array($parsedRl)) {
+            $attempts = array_values(array_filter($parsedRl, fn($t) => is_int($t) && ($now - $t) < 300));
+        }
+    }
+    if (count($attempts) >= 10) {
+        sendJson(429, ['error' => 'Too many failed sign-in attempts. Please wait 5 minutes.']);
+    }
+
+    $body = getJsonBody();
+    $email = strtolower(trim((string)($body['email'] ?? '')));
+    $password = (string)($body['password'] ?? '');
+    $ownerEmail = strtolower(trim((string)($cfg['OWNER_ADMIN_EMAIL'] ?? 'kidezonewestyle1@gmail.com')));
+
+    $row = getSettingsRow($pdo);
+    $storedHash = trim((string)($row['admin_pass_hash'] ?? '')) ?: trim((string)($cfg['ADMIN_PASS_HASH'] ?? ''));
+    if ($storedHash === '') {
+        sendJson(503, ['error' => 'Owner password login is not configured yet. Sign in with Google or set Owner Admin Password in /hostinger Ready-ZIP Builder.']);
+    }
+
+    if ($email === '' || !hash_equals($ownerEmail, $email) || !verifyAdminPasswordHash($password, $storedHash)) {
+        $attempts[] = $now;
+        @file_put_contents($rlFile, json_encode($attempts));
+        sendJson(401, ['error' => 'Invalid owner email or admin password.']);
+    }
+
+    @unlink($rlFile);
+    $token = signAdminSessionToken($ownerEmail, $cfg);
+    sendJson(200, [
+        'ok' => true,
+        'token' => $token,
+        'email' => $ownerEmail,
+        'authMode' => 'password',
+        'expiresIn' => 43200,
+    ]);
 }
 
 if ($method === 'GET' && $route === '/admin/cashfree') {
@@ -1266,7 +1587,7 @@ if ($method === 'PUT' && $route === '/admin/cashfree') {
 
     if ($secretKey !== '') {
         $enc = encryptSecret($secretKey, $cfg);
-        $stmt = $pdo->prepare('UPDATE store_settings SET cashfree_enabled = ?, cashfree_app_id = ?, cashfree_secret_enc = ?, cashfree_env = ? WHERE id = 1');
+        $stmt = $pdo->prepare("UPDATE store_settings SET cashfree_enabled = ?, cashfree_app_id = ?, cashfree_secret_key = '', cashfree_secret_enc = ?, cashfree_env = ? WHERE id = 1");
         $stmt->execute([$enabled ? 1 : 0, $appId, $enc, $envMode]);
     } else {
         $stmt = $pdo->prepare('UPDATE store_settings SET cashfree_enabled = ?, cashfree_app_id = ?, cashfree_env = ? WHERE id = 1');
@@ -1386,7 +1707,7 @@ if ($method === 'POST' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})/sync
         sendJson(404, ['error' => 'Order not found']);
     }
     if (($row['payment_gateway'] ?? '') === 'smbupi') {
-        $smbRes = verifySmbUpiOrder($cfg, (string)$row['order_ref'], (float)$row['total']);
+        $smbRes = verifySmbUpiOrder($pdo, $cfg, (string)$row['order_ref'], (float)$row['total']);
         if ($smbRes['status'] === 'UNKNOWN' || $smbRes['status'] === 'INVALID') {
             sendJson(502, ['error' => 'Could not sync with SMB UPI API']);
         }
@@ -1406,7 +1727,11 @@ if ($method === 'POST' && preg_match('#^/admin/orders/([a-zA-Z0-9_-]{1,80})/sync
 if ($method === 'GET' && $route === '/admin/chats') {
     requireAdmin($cfg);
     $stmt = $pdo->query('SELECT id, phone, customer_name AS customerName, sender, body, created_at AS createdAt FROM chat_messages ORDER BY created_at ASC LIMIT 500');
-    sendJson(200, ['messages' => $stmt->fetchAll()]);
+    $msgs = array_map(function ($m) {
+        $m['createdAt'] = gmdate('c', strtotime((string)$m['createdAt']) ?: time());
+        return $m;
+    }, $stmt->fetchAll());
+    sendJson(200, ['messages' => $msgs]);
 }
 
 if ($method === 'POST' && $route === '/admin/chats/reply') {

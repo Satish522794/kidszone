@@ -1,4 +1,4 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/AdminPage-BfXAg-qk.js","assets/HostingerExportPanel-CmzvNdNI.js","assets/HostingerExportPage-DDq23JOt.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/AdminPage-B8pMAF1f.js","assets/HostingerExportPanel-IjpNlBZu.js","assets/HostingerExportPage-QrxZt0It.js"])))=>i.map(i=>d[i]);
 // \0rolldown/runtime.js
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -49617,15 +49617,32 @@ var StoreProvider = ({ children }) => {
 	const [gatewayConfigLoaded, setGatewayConfigLoaded] = (0, import_react.useState)(false);
 	const [wsConnected, setWsConnected] = (0, import_react.useState)(false);
 	const [liveChatReplies, setLiveChatReplies] = (0, import_react.useState)([]);
-	const [adminToken, setAdminToken] = (0, import_react.useState)(null);
-	const [adminEmail, setAdminEmail] = (0, import_react.useState)(null);
+	const initialPwAdmin = (() => {
+		try {
+			const raw = sessionStorage.getItem("kz_admin_pw_session_v1");
+			if (!raw) return null;
+			const parsed = JSON.parse(raw);
+			if (parsed?.token && parsed?.email && typeof parsed.exp === "number" && parsed.exp > Date.now()) return {
+				token: parsed.token,
+				email: parsed.email
+			};
+			sessionStorage.removeItem("kz_admin_pw_session_v1");
+			return null;
+		} catch {
+			return null;
+		}
+	})();
+	const [adminToken, setAdminToken] = (0, import_react.useState)(() => initialPwAdmin?.token || null);
+	const [adminEmail, setAdminEmail] = (0, import_react.useState)(() => initialPwAdmin?.email || null);
+	const [adminAuthMode, setAdminAuthMode] = (0, import_react.useState)(() => initialPwAdmin ? "password" : null);
 	const [lastAdminEventTick, setLastAdminEventTick] = (0, import_react.useState)(0);
 	const [cartDrawerOpen, setCartDrawerOpen] = (0, import_react.useState)(false);
 	const [menuDrawerOpen, setMenuDrawerOpen] = (0, import_react.useState)(false);
 	const [searchOpen, setSearchOpen] = (0, import_react.useState)(false);
 	const [toastMessage, setToastMessage] = (0, import_react.useState)(null);
 	const wsRef = (0, import_react.useRef)(null);
-	const adminTokenRef = (0, import_react.useRef)(null);
+	const adminTokenRef = (0, import_react.useRef)(initialPwAdmin?.token || null);
+	const adminAuthModeRef = (0, import_react.useRef)(initialPwAdmin ? "password" : null);
 	const subscribedOrdersRef = (0, import_react.useRef)(/* @__PURE__ */ new Set());
 	const subscribedPhonesRef = (0, import_react.useRef)(/* @__PURE__ */ new Set());
 	const productDetailCacheRef = (0, import_react.useRef)(/* @__PURE__ */ new Map());
@@ -49633,10 +49650,22 @@ var StoreProvider = ({ children }) => {
 	const baseProductsRef = (0, import_react.useRef)(PRODUCTS);
 	const firestoreOverridesRef = (0, import_react.useRef)([]);
 	const productsSigRef = (0, import_react.useRef)("");
-	const setAdminSession = (0, import_react.useCallback)((token, email) => {
+	const hostingerBackendRef = (0, import_react.useRef)(false);
+	const setAdminSession = (0, import_react.useCallback)((token, email, mode) => {
+		const nextMode = token ? mode || "firebase" : null;
 		adminTokenRef.current = token;
+		adminAuthModeRef.current = nextMode;
 		setAdminToken(token);
 		setAdminEmail(email);
+		setAdminAuthMode(nextMode);
+		try {
+			if (token && email && nextMode === "password") sessionStorage.setItem("kz_admin_pw_session_v1", JSON.stringify({
+				token,
+				email,
+				exp: Date.now() + 396e5
+			}));
+			else sessionStorage.removeItem("kz_admin_pw_session_v1");
+		} catch {}
 		if (token && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
 			type: "auth:admin",
 			token
@@ -49713,8 +49742,8 @@ var StoreProvider = ({ children }) => {
 				hidden: ov.hidden
 			};
 		}).filter((p) => !p.hidden);
-		const combined = [...customFromFs, ...mergedBase];
-		const sig = combined.map((p) => `${p.id}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.images?.[0] || ""}`).join("|");
+		const combined = hostingerBackendRef.current ? base.filter((p) => !p.hidden) : [...customFromFs, ...mergedBase];
+		const sig = combined.map((p) => `${p.id}:${p.title}:${p.category}:${p.categoryLabel}:${p.price}:${p.mrp}:${p.onHome ? 1 : 0}:${p.hidden ? 1 : 0}:${p.images?.[0] || ""}`).join("|");
 		if (sig === productsSigRef.current) return;
 		productsSigRef.current = sig;
 		productDetailCacheRef.current.clear();
@@ -49756,10 +49785,13 @@ var StoreProvider = ({ children }) => {
 	}, []);
 	(0, import_react.useEffect)(() => {
 		fetch("/api/payments/config").then((r) => r.ok ? r.json() : null).then((data) => {
-			if (data && typeof data.cashfreeEnabled === "boolean") setGatewayConfig((prev) => ({
-				...prev,
-				...data
-			}));
+			if (data && typeof data.cashfreeEnabled === "boolean") {
+				if (data.backend === "hostinger-mysql") hostingerBackendRef.current = true;
+				setGatewayConfig((prev) => ({
+					...prev,
+					...data
+				}));
+			}
 		}).catch(() => {}).finally(() => {
 			setGatewayConfigLoaded(true);
 		});
@@ -49774,13 +49806,14 @@ var StoreProvider = ({ children }) => {
 				authSettled = true;
 				try {
 					const token = await fbUser.getIdToken();
-					setAdminSession(token, getFirebaseUserEmail(fbUser) || "kidezonewestyle1@gmail.com");
+					setAdminSession(token, getFirebaseUserEmail(fbUser) || "kidezonewestyle1@gmail.com", "firebase");
 				} catch {}
-			} else if (authSettled || !isVerifiedOwnerUser(auth.currentUser)) {
+			} else if (adminAuthModeRef.current === "password") {} else if (authSettled || !isVerifiedOwnerUser(auth.currentUser)) {
 				if (!adminTokenRef.current || !auth.currentUser) setAdminSession(null, null);
 			}
 		});
 		const unsubSettings = subscribePublicStoreSettings((fsSettings) => {
+			if (hostingerBackendRef.current) return;
 			setGatewayConfig((prev) => ({
 				...prev,
 				cashfreeEnabled: fsSettings.cashfreeEnabled,
@@ -49790,6 +49823,7 @@ var StoreProvider = ({ children }) => {
 			}));
 		});
 		const unsubProducts = subscribeFirestoreProducts((items) => {
+			if (hostingerBackendRef.current) return;
 			firestoreOverridesRef.current = items;
 			reconcileProducts();
 		});
@@ -49817,22 +49851,24 @@ var StoreProvider = ({ children }) => {
 		let pollTimer = null;
 		let fastPollTimer = null;
 		let failedAttempts = 0;
+		const syncPublicFromApi = () => {
+			fetch("/api/payments/config").then((r) => r.ok ? r.json() : null).then((data) => {
+				if (data && typeof data.cashfreeEnabled === "boolean") {
+					if (data.backend === "hostinger-mysql") hostingerBackendRef.current = true;
+					setGatewayConfig((prev) => ({
+						...prev,
+						...data
+					}));
+					setGatewayConfigLoaded(true);
+				}
+			}).catch(() => {});
+			fetch("/api/products?view=summary").then((r) => r.ok ? r.json() : null).then((data) => {
+				if (data && Array.isArray(data.products) && data.products.length > 0) applyServerProducts(data.products);
+			}).catch(() => {});
+		};
 		const startPollingFallback = () => {
 			if (pollTimer || closed) return;
-			pollTimer = setInterval(() => {
-				fetch("/api/payments/config").then((r) => r.ok ? r.json() : null).then((data) => {
-					if (data && typeof data.cashfreeEnabled === "boolean") {
-						setGatewayConfig((prev) => ({
-							...prev,
-							...data
-						}));
-						setGatewayConfigLoaded(true);
-					}
-				}).catch(() => {});
-				fetch("/api/products?view=summary").then((r) => r.ok ? r.json() : null).then((data) => {
-					if (data && Array.isArray(data.products) && data.products.length > 0) applyServerProducts(data.products);
-				}).catch(() => {});
-			}, 12e3);
+			pollTimer = setInterval(syncPublicFromApi, 5e3);
 			fastPollTimer = setInterval(() => {
 				if (adminTokenRef.current) setLastAdminEventTick((t) => t + 1);
 				subscribedPhonesRef.current.forEach((phone) => {
@@ -49844,10 +49880,18 @@ var StoreProvider = ({ children }) => {
 						});
 					}).catch(() => {});
 				});
-			}, 4e3);
+			}, 3500);
 		};
+		const onVisibilityChange = () => {
+			if (document.visibilityState === "visible") syncPublicFromApi();
+		};
+		document.addEventListener("visibilitychange", onVisibilityChange);
 		const connect = () => {
 			if (closed) return;
+			if (hostingerBackendRef.current) {
+				startPollingFallback();
+				return;
+			}
 			let opened = false;
 			const url = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`;
 			const ws = new WebSocket(url);
@@ -49910,7 +49954,7 @@ var StoreProvider = ({ children }) => {
 				wsRef.current = null;
 				if (closed) return;
 				if (!opened) failedAttempts += 1;
-				if (failedAttempts >= 2) {
+				if (failedAttempts >= 2 || hostingerBackendRef.current) {
 					startPollingFallback();
 					return;
 				}
@@ -49923,6 +49967,7 @@ var StoreProvider = ({ children }) => {
 		connect();
 		return () => {
 			closed = true;
+			document.removeEventListener("visibilitychange", onVisibilityChange);
 			if (reconnectTimer) clearTimeout(reconnectTimer);
 			if (pollTimer) clearInterval(pollTimer);
 			if (fastPollTimer) clearInterval(fastPollTimer);
@@ -50154,6 +50199,7 @@ var StoreProvider = ({ children }) => {
 			liveChatReplies,
 			adminToken,
 			adminEmail,
+			adminAuthMode,
 			setAdminSession,
 			lastAdminEventTick
 		},
@@ -54607,8 +54653,8 @@ var HelpPage = ({ slug }) => {
 	});
 };
 // src/App.tsx
-var AdminPage = (0, import_react.lazy)(() => __vitePreload(() => import("./AdminPage-BfXAg-qk.js").then((m) => ({ default: m.AdminPage })), __vite__mapDeps([0,1])));
-var HostingerExportPage = (0, import_react.lazy)(() => __vitePreload(() => import("./HostingerExportPage-DDq23JOt.js").then((m) => ({ default: m.HostingerExportPage })), __vite__mapDeps([2,1])));
+var AdminPage = (0, import_react.lazy)(() => __vitePreload(() => import("./AdminPage-B8pMAF1f.js").then((m) => ({ default: m.AdminPage })), __vite__mapDeps([0,1])));
+var HostingerExportPage = (0, import_react.lazy)(() => __vitePreload(() => import("./HostingerExportPage-QrxZt0It.js").then((m) => ({ default: m.HostingerExportPage })), __vite__mapDeps([2,1])));
 var AppRouter = () => {
 	const { route, toastMessage } = useStore();
 	const [pathname, search] = route.split("?");

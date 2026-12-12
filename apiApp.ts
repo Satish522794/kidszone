@@ -288,10 +288,82 @@ async function verifyTokenViaIdentityToolkit(
   }
 }
 
+function hashAdminPassword(password: string): string {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256');
+  return `pbkdf2$sha256$100000$${salt.toString('hex')}$${derived.toString('hex')}`;
+}
+
+function verifyAdminPasswordHash(password: string, storedHash: string): boolean {
+  const trimmed = storedHash.trim();
+  if (!password || !trimmed) return false;
+  if (trimmed.startsWith('pbkdf2$sha256$')) {
+    const parts = trimmed.split('$');
+    if (parts.length !== 5) return false;
+    const iters = Math.max(1000, Math.min(500000, Number(parts[2]) || 100000));
+    const saltHex = parts[3];
+    const expectedHex = parts[4].toLowerCase();
+    if (!/^[0-9a-f]+$/i.test(saltHex) || !/^[0-9a-f]+$/i.test(expectedHex)) return false;
+    const salt = Buffer.from(saltHex, 'hex');
+    const derivedHex = crypto
+      .pbkdf2Sync(password, salt, iters, expectedHex.length / 2 || 32, 'sha256')
+      .toString('hex')
+      .toLowerCase();
+    return safeEqualString(expectedHex, derivedHex);
+  }
+  return false;
+}
+
+function signAdminSessionToken(email: string): string {
+  const payload = JSON.stringify({
+    email: email.trim().toLowerCase(),
+    role: 'owner',
+    exp: Math.floor(Date.now() / 1000) + 43200,
+  });
+  const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', ENC_KEY).update(payloadB64).digest('base64url');
+  return `kzadm.v1.${payloadB64}.${sig}`;
+}
+
+function verifyAdminSessionToken(token: string): { ok: true; email: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 4 || parts[0] !== 'kzadm' || parts[1] !== 'v1') {
+    return null;
+  }
+  const [, , payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSig = crypto.createHmac('sha256', ENC_KEY).update(payloadB64).digest('base64url');
+  if (!safeEqualString(sigB64, expectedSig)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      email?: string;
+      role?: string;
+      exp?: number;
+    };
+    const email = String(payload.email || '').trim().toLowerCase();
+    if (
+      payload.role !== 'owner' ||
+      !email ||
+      !isAllowedOwnerEmail(email) ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+    return { ok: true, email };
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyAdminTokenWithReason(
   token: string
 ): Promise<{ ok: true; email: string } | { ok: false; reason: string }> {
   if (!token) return { ok: false, reason: 'missing_token' };
+  if (token.startsWith('kzadm.v1.')) {
+    const sess = verifyAdminSessionToken(token);
+    return sess ? sess : { ok: false, reason: 'invalid_session_token' };
+  }
   if (!FIREBASE_PROJECT_ID) return { ok: false, reason: 'missing_project_id' };
 
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -1977,11 +2049,40 @@ export function createApiApp(): express.Express {
     res.json({ message: msg });
   });
 
-  // Owner-Only Admin APIs (strictly authenticated via Firebase RS256 Google ID Token)
+  // Owner-Only Admin APIs (authenticated via Firebase Google ID Token or Owner Password Session)
   app.get('/api/admin/status', (_req, res) => {
+    const envHash = String(process.env.ADMIN_PASS_HASH || '').trim();
     res.json({
       configured: true,
       ownerOnly: true,
+      passwordLoginEnabled: Boolean(envHash),
+      backend: 'node',
+      dbConnected: true,
+      ownerEmail: OWNER_ADMIN_EMAIL,
+    });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const envHash = String(process.env.ADMIN_PASS_HASH || '').trim();
+    if (!envHash) {
+      res.status(503).json({
+        error: 'Password login is disabled on this preview server; use Sign in with Google.',
+      });
+      return;
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!email || !isAllowedOwnerEmail(email) || !verifyAdminPasswordHash(password, envHash)) {
+      res.status(401).json({ error: 'Invalid owner email or admin password.' });
+      return;
+    }
+    const token = signAdminSessionToken(email);
+    res.json({
+      ok: true,
+      token,
+      email,
+      authMode: 'password',
+      expiresIn: 43200,
     });
   });
 
@@ -2570,6 +2671,13 @@ export function createApiApp(): express.Express {
         : savedPx.pixelId
     );
 
+    const rawAdminPass = typeof body.adminPassword === 'string' ? body.adminPassword : '';
+    if (rawAdminPass && rawAdminPass.length < 6) {
+      res.status(400).json({ error: 'Owner Admin Password must be at least 6 characters.' });
+      return;
+    }
+    const adminPassHash = rawAdminPass ? hashAdminPassword(rawAdminPass) : '';
+
     const encKey = crypto.randomBytes(32).toString('hex');
     const configPhp = [
       '<?php',
@@ -2585,8 +2693,10 @@ export function createApiApp(): express.Express {
       `    'DB_PASS' => ${toPhpSingleQuoted(dbPass)},`,
       `    'APP_URL' => ${toPhpSingleQuoted(appUrl)},`,
       `    'APP_ENC_KEY' => ${toPhpSingleQuoted(encKey)},`,
-      `    'OWNER_ADMIN_EMAIL' => ${toPhpSingleQuoted(OWNER_ADMIN_EMAIL)},`,
+      `    'OWNER_ADMIN_EMAIL' => ${toPhpSingleQuoted(DEFAULT_OWNER_EMAIL)},`,
+      `    'ADMIN_PASS_HASH' => ${toPhpSingleQuoted(adminPassHash)},`,
       `    'FIREBASE_PROJECT_ID' => ${toPhpSingleQuoted(FIREBASE_PROJECT_ID)},`,
+      `    'FIREBASE_WEB_API_KEY' => ${toPhpSingleQuoted(FIREBASE_WEB_API_KEY)},`,
       `    'CASHFREE_APP_ID' => ${toPhpSingleQuoted(cfAppId)},`,
       `    'CASHFREE_SECRET_KEY' => ${toPhpSingleQuoted(cfSecret)},`,
       `    'CASHFREE_ENV' => ${toPhpSingleQuoted(cfEnv)},`,
