@@ -13,8 +13,14 @@ declare global {
   }
 }
 
-const initializedPixels = new Set<string>();
-let scriptInjected = false;
+export const DEFAULT_META_PIXEL_ID = '29400591869609345';
+
+const initializedPixels = new Set<string>(
+  typeof window !== 'undefined' && typeof window.fbq === 'function' ? [DEFAULT_META_PIXEL_ID] : []
+);
+let scriptInjected =
+  typeof document !== 'undefined' &&
+  Boolean(document.querySelector('script[src*="connect.facebook.net/en_US/fbevents.js"]'));
 
 export function isValidPixelId(pixelId: string): boolean {
   return /^\d{10,22}$/.test(pixelId.trim());
@@ -38,7 +44,10 @@ function ensureFbqLoaded(): FbqFn | null {
     window.fbq = fbq;
   }
 
-  if (!scriptInjected) {
+  if (
+    !scriptInjected &&
+    !document.querySelector('script[src*="connect.facebook.net/en_US/fbevents.js"]')
+  ) {
     scriptInjected = true;
     const script = document.createElement('script');
     script.async = true;

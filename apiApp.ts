@@ -635,7 +635,7 @@ function loadStore(): PersistentStore {
     },
     pixel: {
       enabled: true,
-      pixelId: '',
+      pixelId: '29400591869609345',
       updatedAt: new Date().toISOString(),
     },
     siteSettings: { ...DEFAULT_SITE_SETTINGS },

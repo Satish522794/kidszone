@@ -21,6 +21,7 @@ import {
 } from '../types';
 import { COLLECTIONS, PRODUCTS as INITIAL_PRODUCTS } from '../data/catalog';
 import {
+  DEFAULT_META_PIXEL_ID,
   syncFacebookPixel,
   trackPixelEvent,
   trackPixelPageView,
@@ -192,8 +193,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     cashfreeEnabled: true,
     cashfreeConfigured: false,
     cashfreeEnv: 'production',
-    facebookPixelEnabled: false,
-    facebookPixelId: '',
+    facebookPixelEnabled: true,
+    facebookPixelId: DEFAULT_META_PIXEL_ID,
   });
   const [gatewayConfigLoaded, setGatewayConfigLoaded] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
@@ -233,6 +234,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const productsSigRef = useRef<string>('');
   const categoriesSigRef = useRef<string>('');
   const hostingerBackendRef = useRef(false);
+  const lastTrackedPageRef = useRef<string>(
+    typeof window !== 'undefined' && typeof window.fbq === 'function'
+      ? `${window.location.pathname + window.location.search}|${DEFAULT_META_PIXEL_ID}`
+      : ''
+  );
 
   const setAdminSession = useCallback(
     (
@@ -375,7 +381,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     if (gatewayConfig.facebookPixelEnabled && gatewayConfig.facebookPixelId) {
-      trackPixelPageView(gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId);
+      const pageKey = `${route}|${gatewayConfig.facebookPixelId}`;
+      if (lastTrackedPageRef.current !== pageKey) {
+        lastTrackedPageRef.current = pageKey;
+        trackPixelPageView(gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId);
+      }
     }
   }, [route, gatewayConfig.facebookPixelEnabled, gatewayConfig.facebookPixelId]);
 
@@ -589,13 +599,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const unsubSettings = subscribePublicStoreSettings((fsSettings: FirestorePublicStoreSettings) => {
       if (hostingerBackendRef.current) return;
-      setGatewayConfig((prev) => ({
-        ...prev,
-        cashfreeEnabled: fsSettings.cashfreeEnabled,
-        cashfreeEnv: fsSettings.cashfreeEnv,
-        facebookPixelEnabled: fsSettings.facebookPixelEnabled,
-        facebookPixelId: fsSettings.facebookPixelEnabled ? fsSettings.facebookPixelId : '',
-      }));
+      setGatewayConfig((prev) => {
+        const resolvedPixelId =
+          fsSettings.facebookPixelId || prev.facebookPixelId || DEFAULT_META_PIXEL_ID;
+        const resolvedPixelEnabled = fsSettings.facebookPixelId
+          ? fsSettings.facebookPixelEnabled
+          : prev.facebookPixelEnabled;
+        return {
+          ...prev,
+          cashfreeEnabled: fsSettings.cashfreeEnabled,
+          cashfreeEnv: fsSettings.cashfreeEnv,
+          facebookPixelEnabled: resolvedPixelEnabled,
+          facebookPixelId: resolvedPixelEnabled ? resolvedPixelId : '',
+        };
+      });
     });
 
     const unsubProducts = subscribeFirestoreProducts((items) => {

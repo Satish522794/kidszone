@@ -43,5 +43,5 @@ return [
     'SMBUPI_WEBHOOK_SECRET' => '',
 
     // Optional Facebook (Meta) Pixel ID (also editable live inside /admin)
-    'FACEBOOK_PIXEL_ID' => '',
+    'FACEBOOK_PIXEL_ID' => '29400591869609345',
 ];

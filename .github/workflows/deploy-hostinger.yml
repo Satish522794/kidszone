@@ -32,6 +32,7 @@ jobs:
           CASHFREE_APP_ID="15638511e1b2936baade3ea9e841583651"
           CASHFREE_SECRET_KEY="cfsk_ma_prod_8added6c0c5abf5c62a63ab5b35e033d_b48f0c34"
           CASHFREE_ENV="production"
+          FACEBOOK_PIXEL_ID="29400591869609345"
           PORT=3000
           EOF
 

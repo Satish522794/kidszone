@@ -58,7 +58,7 @@ function generateSqlDump(products) {
     ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;',
     '',
     'INSERT INTO `store_settings` (`id`, `active_gateway`, `cashfree_enabled`, `cashfree_app_id`, `cashfree_secret_key`, `cashfree_env`, `smbupi_enabled`, `facebook_pixel_enabled`, `facebook_pixel_id`, `admin_session_version`, `categories_seeded`)',
-    "VALUES (1, 'cashfree', 1, '', '', 'production', 0, 1, '', 1, 1)",
+    "VALUES (1, 'cashfree', 1, '', '', 'production', 0, 1, '29400591869609345', 1, 1)",
     'ON DUPLICATE KEY UPDATE `id` = `id`;',
     '',
     'CREATE TABLE IF NOT EXISTS `products` (',
