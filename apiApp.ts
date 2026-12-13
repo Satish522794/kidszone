@@ -160,14 +160,11 @@ const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
 const RUNTIME_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const ENC_KEY = crypto.createHash('sha256').update(RUNTIME_SECRET).digest();
-const DEFAULT_OWNER_EMAIL = 'kidezonewestyle1@gmail.com';
+const DEFAULT_OWNER_EMAIL = 'kidezoneadmin';
 const ENV_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-const OWNER_ADMIN_EMAIL =
-  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ENV_ADMIN_EMAIL) ? ENV_ADMIN_EMAIL : DEFAULT_OWNER_EMAIL;
+const OWNER_ADMIN_EMAIL = ENV_ADMIN_EMAIL || DEFAULT_OWNER_EMAIL;
 const ALLOWED_OWNER_EMAILS = Array.from(
-  new Set(
-    [DEFAULT_OWNER_EMAIL, ENV_ADMIN_EMAIL].filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))
-  )
+  new Set([DEFAULT_OWNER_EMAIL, ENV_ADMIN_EMAIL].filter(Boolean))
 );
 
 const firebaseConfigCandidates = [
@@ -642,7 +639,7 @@ function loadStore(): PersistentStore {
       updatedAt: new Date().toISOString(),
     },
     siteSettings: { ...DEFAULT_SITE_SETTINGS },
-    adminPassHash: '',
+    adminPassHash: bcrypt.hashSync('admin@123', 12),
     adminSessionVersion: 1,
     categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
     deletedProductIds: [],
@@ -659,7 +656,10 @@ function loadStore(): PersistentStore {
       cashfree: { ...defaultStore.cashfree, ...(parsed.cashfree || {}) },
       pixel: { ...defaultStore.pixel, ...(parsed.pixel || {}) },
       siteSettings: { ...defaultStore.siteSettings, ...(parsed.siteSettings || {}) },
-      adminPassHash: typeof parsed.adminPassHash === 'string' ? parsed.adminPassHash : '',
+      adminPassHash:
+        typeof parsed.adminPassHash === 'string' && parsed.adminPassHash.trim()
+          ? parsed.adminPassHash
+          : bcrypt.hashSync('admin@123', 12),
       adminSessionVersion:
         typeof parsed.adminSessionVersion === 'number' && parsed.adminSessionVersion >= 1
           ? parsed.adminSessionVersion

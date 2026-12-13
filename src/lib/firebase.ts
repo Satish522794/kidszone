@@ -32,7 +32,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import { Order, Product } from '../types';
 
-export const OWNER_ADMIN_EMAIL = 'kidezonewestyle1@gmail.com';
+export const OWNER_ADMIN_EMAIL = 'kidezoneadmin';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
