@@ -1437,9 +1437,14 @@ const AdminPageInner: React.FC = () => {
             <h1 style={{ fontSize: 22, fontWeight: 800, marginBottom: 8 }}>
               Owner Admin Sign In
             </h1>
-            <p className="muted" style={{ marginBottom: 18, fontSize: 13.5 }}>
-              Protected by HTTP-only session cookies, CSRF validation, and salted password hashing for {OWNER_ADMIN_EMAIL}.
+            <p className="muted" style={{ marginBottom: 14, fontSize: 13.5 }}>
+              Protected by HTTP-only session cookies, CSRF validation, and salted password hashing.
             </p>
+            <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: 12, fontSize: 13, marginBottom: 16, color: '#166534' }}>
+              <strong>🔑 Default Admin Credentials:</strong><br />
+              Admin ID: <code>kidezoneadmin</code><br />
+              Password: <code>admin@123</code>
+            </div>
 
             {!adminStatusInfo.dbConnected && (
               <div
@@ -1563,10 +1568,10 @@ const AdminPageInner: React.FC = () => {
                   <strong>First-Time Admin Setup:</strong> Create your owner password below (stored securely with salted hashing — never plaintext).
                 </div>
                 <div className="hz-field" style={{ marginBottom: 10 }}>
-                  <label className="form-label" htmlFor="admBootEmail">Owner Email</label>
+                  <label className="form-label" htmlFor="admBootEmail">Admin ID / Username</label>
                   <input
                     id="admBootEmail"
-                    type="email"
+                    type="text"
                     className="form-control"
                     required
                     value={loginEmail}
@@ -1613,10 +1618,10 @@ const AdminPageInner: React.FC = () => {
             ) : adminStatusInfo.passwordLoginEnabled ? (
               <form onSubmit={handlePasswordSignIn} style={{ marginBottom: 18 }}>
                 <div className="hz-field" style={{ marginBottom: 10 }}>
-                  <label className="form-label" htmlFor="admEmail">Owner Email</label>
+                  <label className="form-label" htmlFor="admEmail">Admin ID / Username</label>
                   <input
                     id="admEmail"
-                    type="email"
+                    type="text"
                     className="form-control"
                     required
                     value={loginEmail}
