@@ -2,7 +2,7 @@
   "entities": {
     "StorePublicSettings": {
       "title": "StorePublicSettings",
-      "description": "Public storefront configuration for payment display mode and Meta Pixel tracking (contains zero private secrets).",
+      "description": "Public storefront configuration for payment display mode, Meta Pixel tracking, and site branding/announcement settings (contains zero private secrets).",
       "type": "object",
       "properties": {
         "cashfreeEnabled": {
@@ -24,6 +24,46 @@
           "maxLength": 22,
           "description": "Meta Pixel numeric ID (10 to 22 digits or empty)."
         },
+        "storeName": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Display name of the storefront."
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Short storefront tagline."
+        },
+        "announcementText": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Top announcement bar text."
+        },
+        "offerHeadline": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Promotional offer headline."
+        },
+        "supportEmail": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Public customer support email address."
+        },
+        "supportPhone": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Public customer support phone number."
+        },
+        "shippingNote": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Short shipping note shown on product/checkout pages."
+        },
+        "footerCopyright": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Footer copyright line."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -35,6 +75,55 @@
         "cashfreeEnv",
         "facebookPixelEnabled",
         "facebookPixelId",
+        "updatedAt"
+      ]
+    },
+    "CatalogCategory": {
+      "title": "CatalogCategory",
+      "description": "Dynamic storefront collection/category synchronized live across navigation, home, and catalog filters.",
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+$",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "label": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "colorTheme": {
+          "type": "string",
+          "enum": ["yellow", "teal", "blush", "coral"]
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "showOnHome": {
+          "type": "boolean"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "slug",
+        "label",
+        "colorTheme",
+        "sortOrder",
+        "showOnHome",
+        "hidden",
+        "createdAt",
         "updatedAt"
       ]
     },
@@ -55,17 +144,37 @@
         },
         "category": {
           "type": "string",
-          "enum": ["shirt-short", "boys-sets", "hoodie-set", "girls-set"]
+          "pattern": "^[a-z0-9-]+$",
+          "minLength": 2,
+          "maxLength": 64
         },
         "categoryLabel": {
           "type": "string",
-          "maxLength": 40
+          "maxLength": 64
         },
         "price": {
           "type": "number"
         },
         "mrp": {
           "type": "number"
+        },
+        "stockQty": {
+          "type": "number"
+        },
+        "inStock": {
+          "type": "boolean"
+        },
+        "sku": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "sizes": {
+          "type": "array",
+          "description": "Bounded list of up to 20 size labels."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
         },
         "images": {
           "type": "array",
@@ -220,6 +329,52 @@
         "updatedAt"
       ]
     },
+    "AdminChatMessage": {
+      "title": "AdminChatMessage",
+      "description": "Owner-only real-time customer support chat message synchronized with the Admin Panel.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 80
+        },
+        "phone": {
+          "type": "string",
+          "pattern": "^[6-9]\\d{9}$",
+          "maxLength": 10
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "sender": {
+          "type": "string",
+          "enum": ["customer", "admin"]
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "phone",
+        "customerName",
+        "sender",
+        "body",
+        "createdAt"
+      ]
+    },
     "UserOrderRecord": {
       "title": "UserOrderRecord",
       "description": "Authenticated customer's private order history document.",
@@ -288,6 +443,12 @@
       },
       "description": "Public storefront configuration ('public' document) readable by storefront clients, writable only by verified store owner."
     },
+    "/categories/{categorySlug}": {
+      "schema": {
+        "$ref": "#/entities/CatalogCategory"
+      },
+      "description": "Dynamic storefront categories readable by shoppers, writable only by verified store owner."
+    },
     "/products/{productId}": {
       "schema": {
         "$ref": "#/entities/CatalogProduct"
@@ -305,6 +466,12 @@
         "$ref": "#/entities/AdminOrderRecord"
       },
       "description": "Owner-only real-time order ledger containing customer delivery PII; strictly locked to verified admin."
+    },
+    "/adminChats/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/AdminChatMessage"
+      },
+      "description": "Owner-only real-time customer support chat ledger containing customer phone numbers; strictly locked to verified admin."
     },
     "/users/{userId}/orders/{orderRef}": {
       "schema": {

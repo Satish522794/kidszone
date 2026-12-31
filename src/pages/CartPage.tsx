@@ -156,33 +156,33 @@ export const CartPage: React.FC = () => {
           </div>
 
           {cart.items.length > 0 && (
-            <aside className="hz-cart__sum">
+            <aside className="hz-cart__sum" style={{ borderRadius: 16, border: '1px solid var(--kz-line)' }}>
               <div className="hz-sum-row">
                 <span>Subtotal</span>
-                <span>{formatINR(cart.subtotal)}</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatINR(cart.subtotal)}</span>
               </div>
               {cart.discount > 0 && (
-                <div className="hz-sum-row" style={{ color: 'var(--kz-pink-ink)', fontWeight: 700 }}>
+                <div className="hz-sum-row" style={{ color: 'var(--kz-accent)', fontWeight: 700 }}>
                   <span>Buy 3 Get 1 FREE</span>
-                  <span>−{formatINR(cart.discount)}</span>
+                  <span style={{ fontVariantNumeric: 'tabular-nums' }}>−{formatINR(cart.discount)}</span>
                 </div>
               )}
               <div className="hz-sum-row total">
                 <span>Estimated total</span>
-                <span>{formatINR(cart.grandTotal)}</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatINR(cart.grandTotal)}</span>
               </div>
               <p className="hz-note">
-                Taxes included. Offer applied automatically. Shipping calculated at checkout.
+                Free shipping &amp; taxes included. Offer applied automatically at checkout.
               </p>
               <a
                 href="/address"
-                className="hz-btn hz-btn--block"
+                className="hz-btn hz-btn--primary-buy hz-btn--block"
                 onClick={(e) => {
                   e.preventDefault();
                   navigate('/address');
                 }}
               >
-                Check out
+                Checkout · {formatINR(cart.grandTotal)} →
               </a>
               <a
                 href="/category"

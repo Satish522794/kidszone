@@ -12,6 +12,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidCategorySlug(slug) {
+      return slug is string && slug.size() >= 2 && slug.size() <= 64 && slug.matches('^[a-z0-9-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -34,7 +38,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'kidezoneadmin' ||
+        request.auth.token.email == 'kidezonewestyle1@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -53,6 +57,14 @@ service cloud.firestore {
           'cashfreeEnv',
           'facebookPixelEnabled',
           'facebookPixelId',
+          'storeName',
+          'tagline',
+          'announcementText',
+          'offerHeadline',
+          'supportEmail',
+          'supportPhone',
+          'shippingNote',
+          'footerCopyright',
           'updatedAt'
         ]) &&
         data.cashfreeEnabled is bool &&
@@ -62,6 +74,50 @@ service cloud.firestore {
         data.facebookPixelId is string &&
         data.facebookPixelId.size() <= 22 &&
         data.facebookPixelId.matches('^(\\d{10,22})?$') &&
+        (!('storeName' in data) || (data.storeName is string && data.storeName.size() <= 60)) &&
+        (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 120)) &&
+        (!('announcementText' in data) || (data.announcementText is string && data.announcementText.size() <= 320)) &&
+        (!('offerHeadline' in data) || (data.offerHeadline is string && data.offerHeadline.size() <= 80)) &&
+        (!('supportEmail' in data) || (data.supportEmail is string && data.supportEmail.size() <= 120)) &&
+        (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 32)) &&
+        (!('shippingNote' in data) || (data.shippingNote is string && data.shippingNote.size() <= 200)) &&
+        (!('footerCopyright' in data) || (data.footerCopyright is string && data.footerCopyright.size() <= 100)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll([
+          'slug',
+          'label',
+          'colorTheme',
+          'sortOrder',
+          'showOnHome',
+          'hidden',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'slug',
+          'label',
+          'colorTheme',
+          'sortOrder',
+          'showOnHome',
+          'hidden',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidCategorySlug(data.slug) &&
+        data.label is string &&
+        data.label.size() >= 2 &&
+        data.label.size() <= 64 &&
+        data.colorTheme is string &&
+        data.colorTheme in ['yellow', 'teal', 'blush', 'coral'] &&
+        data.sortOrder is number &&
+        data.sortOrder >= 0 &&
+        data.sortOrder <= 1000 &&
+        data.showOnHome is bool &&
+        data.hidden is bool &&
+        data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
@@ -87,6 +143,11 @@ service cloud.firestore {
           'categoryLabel',
           'price',
           'mrp',
+          'stockQty',
+          'inStock',
+          'sku',
+          'sizes',
+          'description',
           'images',
           'onHome',
           'hidden',
@@ -101,16 +162,19 @@ service cloud.firestore {
         data.title is string &&
         data.title.size() >= 3 &&
         data.title.size() <= 140 &&
-        data.category is string &&
-        data.category.size() <= 40 &&
-        data.category in ['shirt-short', 'boys-sets', 'hoodie-set', 'girls-set'] &&
+        isValidCategorySlug(data.category) &&
         data.categoryLabel is string &&
         data.categoryLabel.size() >= 1 &&
-        data.categoryLabel.size() <= 40 &&
+        data.categoryLabel.size() <= 64 &&
         data.price is number &&
         data.price >= 1 &&
         data.mrp is number &&
         data.mrp >= data.price &&
+        (!('stockQty' in data) || (data.stockQty is number && data.stockQty >= 0 && data.stockQty <= 100000)) &&
+        (!('inStock' in data) || data.inStock is bool) &&
+        (!('sku' in data) || (data.sku is string && data.sku.size() <= 64)) &&
+        (!('sizes' in data) || (data.sizes is list && data.sizes.size() <= 20 && (data.sizes.size() == 0 || (data.sizes[0] is string && data.sizes[0].size() <= 32)))) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 2000)) &&
         data.images is list &&
         data.images.size() >= 1 &&
         data.images.size() <= 10 &&
@@ -204,6 +268,42 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAdminChat(data) {
+      return data.keys().hasAll([
+          'id',
+          'phone',
+          'customerName',
+          'sender',
+          'body',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'phone',
+          'customerName',
+          'sender',
+          'body',
+          'createdAtIso',
+          'createdAt'
+        ]) &&
+        data.id is string &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 80 &&
+        data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.phone is string &&
+        data.phone.size() == 10 &&
+        data.phone.matches('^[6-9]\\d{9}$') &&
+        data.customerName is string &&
+        data.customerName.size() <= 80 &&
+        data.sender is string &&
+        data.sender in ['customer', 'admin'] &&
+        data.body is string &&
+        data.body.size() >= 1 &&
+        data.body.size() <= 1000 &&
+        (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 40)) &&
+        data.createdAt is timestamp;
+    }
+
     function isValidUserOrder(data) {
       return data.keys().hasAll([
           'ownerId',
@@ -275,9 +375,44 @@ service cloud.firestore {
           'cashfreeEnv',
           'facebookPixelEnabled',
           'facebookPixelId',
+          'storeName',
+          'tagline',
+          'announcementText',
+          'offerHeadline',
+          'supportEmail',
+          'supportPhone',
+          'shippingNote',
+          'footerCopyright',
           'updatedAt'
         ]);
       allow delete: if false;
+    }
+
+    // Dynamic storefront categories (public read, strict admin-only mutations)
+    match /categories/{categorySlug} {
+      allow get: if isValidCategorySlug(categorySlug);
+      allow list: if true;
+      allow create: if isAdmin() &&
+        isValidCategorySlug(categorySlug) &&
+        isValidCategory(incoming()) &&
+        incoming().slug == categorySlug &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidCategorySlug(categorySlug) &&
+        isValidCategory(incoming()) &&
+        incoming().slug == existing().slug &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'label',
+          'colorTheme',
+          'sortOrder',
+          'showOnHome',
+          'hidden',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidCategorySlug(categorySlug);
     }
 
     // Storefront live catalog products (public read, strict admin-only mutations)
@@ -302,6 +437,11 @@ service cloud.firestore {
           'categoryLabel',
           'price',
           'mrp',
+          'stockQty',
+          'inStock',
+          'sku',
+          'sizes',
+          'description',
           'images',
           'onHome',
           'hidden',
@@ -339,6 +479,19 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(orderRef);
+    }
+
+    // Owner-only real-time customer support chat ledger
+    match /adminChats/{messageId} {
+      allow get: if isAdmin() && isValidId(messageId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(messageId) &&
+        isValidAdminChat(incoming()) &&
+        incoming().id == messageId &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(messageId);
     }
 
     // Authenticated customer's private order history

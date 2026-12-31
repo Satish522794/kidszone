@@ -11,6 +11,7 @@ import { AddressPage } from './pages/AddressPage';
 import { WishlistPage } from './pages/WishlistPage';
 import { AccountPage } from './pages/AccountPage';
 import { HelpPage } from './pages/HelpPage';
+import { QuickBuyProvider } from './components/QuickBuyModal';
 
 const AdminPage = lazy(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
@@ -110,7 +111,9 @@ const AppRouter: React.FC = () => {
 export default function App() {
   return (
     <StoreProvider>
-      <AppRouter />
+      <QuickBuyProvider>
+        <AppRouter />
+      </QuickBuyProvider>
     </StoreProvider>
   );
 }

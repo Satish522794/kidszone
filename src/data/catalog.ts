@@ -13,10 +13,33 @@ export function toThumbUrl(url: string): string {
 
 export const COLLECTIONS: CollectionInfo[] = [
   { slug: 'shirt-short', label: 'Shirt & Short', colorTheme: 'yellow' },
-  { slug: 'boys-sets', label: 'boys-sets', colorTheme: 'teal' },
+  { slug: 'boys-sets', label: 'Boys Sets', colorTheme: 'teal' },
   { slug: 'hoodie-set', label: 'Hoodie Set', colorTheme: 'blush' },
-  { slug: 'girls-set', label: 'girls-set', colorTheme: 'coral' },
+  { slug: 'girls-set', label: 'Girls Sets', colorTheme: 'coral' },
 ];
+
+export function formatCategoryLabel(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return 'Kids Wear';
+  const map: Record<string, string> = {
+    'boys-sets': 'Boys Sets',
+    'boys-set': 'Boys Sets',
+    'girls-set': 'Girls Sets',
+    'girls-sets': 'Girls Sets',
+    'shirt-short': 'Shirt & Short',
+    'hoodie-set': 'Hoodie Set',
+  };
+  const key = s.toLowerCase();
+  if (map[key]) return map[key];
+  if (s.includes('-') && s === s.toLowerCase()) {
+    return s
+      .split('-')
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ');
+  }
+  return s;
+}
 
 export const HERO_BANNERS = [
   {

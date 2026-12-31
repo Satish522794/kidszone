@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Clock } from 'lucide-react';
 
 function getRemainingParts() {
   const now = new Date();
@@ -23,9 +24,12 @@ export const CountdownTimer: React.FC<{ variant: 'banner' | 'pdp' }> = ({ varian
 
   if (variant === 'banner') {
     return (
-      <div className="kz-offer-clock" role="region" aria-label="Offer">
-        <div className="kz-offer-top">
-          <span>🎁 Buy 3 Get 1 FREE · Sale ends in</span>
+      <div className="kz-offer-clock" role="region" aria-label="Today's offer timer">
+        <div className="page-width kz-offer-top">
+          <span className="kz-offer-top__label">
+            <Clock size={14} aria-hidden="true" />
+            Today&apos;s offer — Buy 3 Get 1 Free ends in
+          </span>
           <span className="kz-offer-timer" role="timer">
             <b>{parts.h}</b>:<b>{parts.m}</b>:<b>{parts.s}</b>
           </span>
@@ -36,7 +40,7 @@ export const CountdownTimer: React.FC<{ variant: 'banner' | 'pdp' }> = ({ varian
 
   return (
     <div className="kz-countdown" role="timer" aria-label="Sale ending soon">
-      <span className="kz-countdown-label">Sale ends in</span>
+      <span className="kz-countdown-label">Offer ends in</span>
       <span className="kz-countdown-time">
         <b>{parts.h}</b>
         <i>h</i>

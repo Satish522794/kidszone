@@ -2,17 +2,28 @@ import React, { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo
 import { COLLECTIONS, KIDS_SIZES, formatINR, toThumbUrl } from '../data/catalog';
 import { DEFAULT_SITE_SETTINGS, useStore } from '../context/StoreContext';
 import {
+  ADMIN_LOGIN_ID,
+  FIREBASE_DATABASE_ID,
+  FIREBASE_PROJECT_ID,
   FirestoreAdminOrderSummary,
+  FirestoreCollectionCounts,
   OWNER_ADMIN_EMAIL,
   auth,
+  deleteFirestoreCategory,
+  deleteFirestoreProduct,
   getFirebaseUserEmail,
+  getFirestoreCounts,
   getFreshOwnerToken,
   isVerifiedOwnerUser,
   savePublicStoreSettings,
   signInOwnerWithGoogle,
   signOutOwner,
+  subscribeAdminChats,
   subscribeAdminOrders,
+  syncAdminChatToFirestore,
   syncAdminOrderToFirestore,
+  syncProductsBatchToFirestore,
+  upsertFirestoreCategory,
   upsertFirestoreProduct,
 } from '../lib/firebase';
 import { HostingerExportPanel } from '../components/HostingerExportPanel';
@@ -36,6 +47,7 @@ type AdminTab =
   | 'site'
   | 'cashfree'
   | 'chat'
+  | 'database'
   | 'security'
   | 'hostinger';
 
@@ -58,7 +70,6 @@ const CATEGORY_THEMES: Array<{ value: CategoryTheme; label: string; swatch: stri
 ];
 
 const DEFAULT_SIZES_TEXT = KIDS_SIZES.slice(2, 9).join(', ');
-const LEGACY_FIRESTORE_CATS = new Set(['shirt-short', 'boys-sets', 'hoodie-set', 'girls-set']);
 
 function parseSizesText(raw: string): string[] {
   return raw
@@ -334,7 +345,7 @@ const AdminPageInner: React.FC = () => {
   const [authError, setAuthError] = useState<string | null>(null);
   const [backendAuthError, setBackendAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
-  const [loginEmail, setLoginEmail] = useState(OWNER_ADMIN_EMAIL);
+  const [loginEmail, setLoginEmail] = useState(ADMIN_LOGIN_ID);
   const [loginPassword, setLoginPassword] = useState('');
   const [bootstrapPassword, setBootstrapPassword] = useState('');
   const [bootstrapConfirm, setBootstrapConfirm] = useState('');
@@ -376,9 +387,16 @@ const AdminPageInner: React.FC = () => {
 
   // Customer Chat state
   const [chatMsgs, setChatMsgs] = useState<SupportChatMessage[]>([]);
+  const [fsChats, setFsChats] = useState<SupportChatMessage[]>([]);
   const [activePhone, setActivePhone] = useState<string>('');
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+
+  // Firestore Database panel state
+  const [fsCounts, setFsCounts] = useState<FirestoreCollectionCounts | null>(null);
+  const [fsSyncing, setFsSyncing] = useState<string | null>(null);
+  const [fsProgress, setFsProgress] = useState<string>('');
+  const [fsStatusMsg, setFsStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Categories state
   const [adminCategories, setAdminCategories] = useState<CollectionInfo[]>(
@@ -575,17 +593,23 @@ const AdminPageInner: React.FC = () => {
       }
       if (siteRes.ok) {
         const siteData = await siteRes.json();
-        if (siteData && siteData.siteSettings) {
+        const nextSite = siteData?.siteSettings || (siteData?.storeName ? siteData : null);
+        if (nextSite) {
           setSiteSettingsDraft({
             ...DEFAULT_SITE_SETTINGS,
-            ...(siteData.siteSettings as SiteSettings),
+            ...(nextSite as SiteSettings),
           });
         }
+      }
+
+      if (!isHostingerMysql) {
+        const counts = await getFirestoreCounts(isFirebaseOwner).catch(() => null);
+        if (counts) setFsCounts(counts);
       }
     } catch {
       // ignore transient network errors
     }
-  }, [adminAuthenticated, adminToken, isFirebaseOwner, adminFetch, setAdminSession, syncCatDrafts]);
+  }, [adminAuthenticated, adminToken, isFirebaseOwner, isHostingerMysql, adminFetch, setAdminSession, syncCatDrafts]);
 
   useEffect(() => {
     if (!adminAuthenticated && !adminToken) return;
@@ -594,7 +618,16 @@ const AdminPageInner: React.FC = () => {
     const unsubOrders = subscribeAdminOrders((fsList) => {
       setFsOrders(fsList.map(firestoreSummaryToOrder));
     });
-    return () => unsubOrders();
+    const unsubChats = subscribeAdminChats((list) => {
+      setFsChats(list);
+      if (list.length > 0) {
+        setActivePhone((prev) => prev || list[list.length - 1].phone);
+      }
+    });
+    return () => {
+      unsubOrders();
+      unsubChats();
+    };
   }, [adminAuthenticated, adminToken, lastAdminEventTick, isFirebaseOwner, loadAdminData]);
 
   useEffect(() => {
@@ -821,7 +854,7 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.product) {
         const added = data.product as Product;
         setAdminProducts((prev) => [added, ...prev]);
-        if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(added.category)) {
+        if (isFirebaseOwner && !isHostingerMysql) {
           await upsertFirestoreProduct(added).catch(() => {});
         }
         setNewProdTitle('');
@@ -913,7 +946,7 @@ const AdminPageInner: React.FC = () => {
       if (resp.ok && data.product) {
         const updated = data.product as Product;
         setAdminProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-        if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(updated.category)) {
+        if (isFirebaseOwner && !isHostingerMysql) {
           await upsertFirestoreProduct(updated).catch(() => {});
         }
         setEditDraft(null);
@@ -944,7 +977,7 @@ const AdminPageInner: React.FC = () => {
           delete next[productId];
           return next;
         });
-        if (isFirebaseOwner && !isHostingerMysql && LEGACY_FIRESTORE_CATS.has(updated.category)) {
+        if (isFirebaseOwner && !isHostingerMysql) {
           await upsertFirestoreProduct(updated).catch(() => {});
         }
         showToast('Product updated in real time');
@@ -958,6 +991,7 @@ const AdminPageInner: React.FC = () => {
 
   const handleDeleteProduct = async (productId: string) => {
     setSavingProdId(productId);
+    const target = adminProducts.find((p) => p.id === productId);
     try {
       const resp = await adminFetch(`/api/admin/products/${encodeURIComponent(productId)}`, {
         method: 'DELETE',
@@ -965,6 +999,13 @@ const AdminPageInner: React.FC = () => {
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
         setAdminProducts((prev) => prev.filter((p) => p.id !== productId));
+        if (isFirebaseOwner && !isHostingerMysql) {
+          if (target?.isCustom) {
+            await deleteFirestoreProduct(productId).catch(() => {});
+          } else if (target) {
+            await upsertFirestoreProduct({ ...target, hidden: true }).catch(() => {});
+          }
+        }
         setConfirmDeleteProdId(null);
         if (editDraft?.id === productId) setEditDraft(null);
         showToast('Product deleted from live storefront');
@@ -994,10 +1035,24 @@ const AdminPageInner: React.FC = () => {
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && Array.isArray(data.categories)) {
-        syncCatDrafts(data.categories as CollectionInfo[]);
+        const nextCats = data.categories as CollectionInfo[];
+        syncCatDrafts(nextCats);
+        if (isFirebaseOwner && !isHostingerMysql) {
+          const targetSlug = (data.category?.slug || newCatSlug.trim() || newCatLabel.trim())
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '');
+          const createdCat =
+            (data.category as CollectionInfo | undefined) ||
+            nextCats.find((c) => c.slug === targetSlug) ||
+            nextCats.find((c) => c.label.toLowerCase() === newCatLabel.trim().toLowerCase());
+          if (createdCat) {
+            await upsertFirestoreCategory(createdCat).catch(() => {});
+          }
+        }
         setNewCatLabel('');
         setNewCatSlug('');
-        setNewCatOrder(String((data.categories as CollectionInfo[]).length + 1));
+        setNewCatOrder(String(nextCats.length + 1));
         showToast('Category added & synced live');
       } else {
         showToast(data.error || 'Could not create category');
@@ -1025,10 +1080,17 @@ const AdminPageInner: React.FC = () => {
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && Array.isArray(data.categories)) {
-        syncCatDrafts(data.categories as CollectionInfo[]);
+        const nextCats = data.categories as CollectionInfo[];
+        syncCatDrafts(nextCats);
         setAdminProducts((prev) =>
           prev.map((p) => (p.category === slug ? { ...p, categoryLabel: draft.label.trim() } : p))
         );
+        if (isFirebaseOwner && !isHostingerMysql) {
+          const savedCat = nextCats.find((c) => c.slug === slug);
+          if (savedCat) {
+            await upsertFirestoreCategory(savedCat).catch(() => {});
+          }
+        }
         showToast('Category updated across navigation & home');
       } else {
         showToast(data.error || 'Could not update category');
@@ -1053,16 +1115,29 @@ const AdminPageInner: React.FC = () => {
       );
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && Array.isArray(data.categories)) {
-        syncCatDrafts(data.categories as CollectionInfo[]);
-        const nextCat = (data.categories as CollectionInfo[]).find((c) => c.slug === fallback);
+        const nextCats = data.categories as CollectionInfo[];
+        syncCatDrafts(nextCats);
+        const nextCat = nextCats.find((c) => c.slug === fallback);
         if (nextCat) {
+          const affected: Product[] = [];
           setAdminProducts((prev) =>
-            prev.map((p) =>
-              p.category === slug
-                ? { ...p, category: nextCat.slug, categoryLabel: nextCat.label }
-                : p
-            )
+            prev.map((p) => {
+              if (p.category === slug) {
+                const updatedProd = { ...p, category: nextCat.slug, categoryLabel: nextCat.label };
+                affected.push(updatedProd);
+                return updatedProd;
+              }
+              return p;
+            })
           );
+          if (isFirebaseOwner && !isHostingerMysql) {
+            await deleteFirestoreCategory(slug).catch(() => {});
+            if (affected.length > 0 && affected.length <= 200) {
+              await syncProductsBatchToFirestore(affected).catch(() => {});
+            }
+          }
+        } else if (isFirebaseOwner && !isHostingerMysql) {
+          await deleteFirestoreCategory(slug).catch(() => {});
         }
         setConfirmDeleteCatSlug(null);
         showToast('Category deleted & products reassigned');
@@ -1099,12 +1174,15 @@ const AdminPageInner: React.FC = () => {
       setCfSettings(savedCf);
       setCfSecretInput('');
       if (isFirebaseOwner && !isHostingerMysql) {
-        await savePublicStoreSettings({
-          cashfreeEnabled: savedCf.enabled,
-          cashfreeEnv: savedCf.env,
-          facebookPixelEnabled: pixelSettings.enabled,
-          facebookPixelId: pixelSettings.pixelId,
-        }).catch(() => {});
+        await savePublicStoreSettings(
+          {
+            cashfreeEnabled: savedCf.enabled,
+            cashfreeEnv: savedCf.env,
+            facebookPixelEnabled: pixelSettings.enabled,
+            facebookPixelId: pixelSettings.pixelId,
+          },
+          siteSettingsDraft
+        ).catch(() => {});
       }
       setCfBanner({
         type: 'ok',
@@ -1171,12 +1249,15 @@ const AdminPageInner: React.FC = () => {
       const savedPx = data as AdminPixelSettings;
       setPixelSettings(savedPx);
       if (isFirebaseOwner && !isHostingerMysql) {
-        await savePublicStoreSettings({
-          cashfreeEnabled: cfSettings.enabled,
-          cashfreeEnv: cfSettings.env,
-          facebookPixelEnabled: savedPx.enabled,
-          facebookPixelId: savedPx.pixelId,
-        }).catch(() => {});
+        await savePublicStoreSettings(
+          {
+            cashfreeEnabled: cfSettings.enabled,
+            cashfreeEnv: cfSettings.env,
+            facebookPixelEnabled: savedPx.enabled,
+            facebookPixelId: savedPx.pixelId,
+          },
+          siteSettingsDraft
+        ).catch(() => {});
       }
       setPixelBanner({
         type: 'ok',
@@ -1251,12 +1332,15 @@ const AdminPageInner: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: activePhone, body: replyText.trim() }),
       });
+      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
+        if (isFirebaseOwner && !isHostingerMysql && data?.message) {
+          await syncAdminChatToFirestore(data.message as SupportChatMessage).catch(() => {});
+        }
         setReplyText('');
         await loadAdminData();
       } else {
-        const err = await resp.json().catch(() => ({}));
-        showToast(err.error || 'Could not send reply');
+        showToast(data.error || 'Could not send reply');
       }
     } finally {
       setSendingReply(false);
@@ -1322,14 +1406,27 @@ const AdminPageInner: React.FC = () => {
         body: JSON.stringify(siteSettingsDraft),
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.siteSettings) {
+      const savedSite = data?.siteSettings || (data?.storeName ? data : null);
+      if (!resp.ok || !savedSite) {
         setSiteBanner({ type: 'err', text: data.error || 'Could not save website settings.' });
         return;
       }
-      setSiteSettingsDraft({
+      const nextSite: SiteSettings = {
         ...DEFAULT_SITE_SETTINGS,
-        ...(data.siteSettings as SiteSettings),
-      });
+        ...(savedSite as SiteSettings),
+      };
+      setSiteSettingsDraft(nextSite);
+      if (isFirebaseOwner && !isHostingerMysql) {
+        await savePublicStoreSettings(
+          {
+            cashfreeEnabled: cfSettings.enabled,
+            cashfreeEnv: cfSettings.env,
+            facebookPixelEnabled: pixelSettings.enabled,
+            facebookPixelId: pixelSettings.pixelId,
+          },
+          nextSite
+        ).catch(() => {});
+      }
       setSiteBanner({
         type: 'ok',
         text: 'Website settings saved & synced live across storefront.',
@@ -1339,6 +1436,143 @@ const AdminPageInner: React.FC = () => {
       setSiteBanner({ type: 'err', text: 'Network error saving website settings.' });
     } finally {
       setSiteSaving(false);
+    }
+  };
+
+  // Firestore Database Sync Helpers (Explicit User Actions)
+  const refreshFirestoreCounts = async () => {
+    setFsStatusMsg(null);
+    const counts = await getFirestoreCounts(isFirebaseOwner).catch(() => null);
+    if (counts) {
+      setFsCounts(counts);
+      showToast('Firestore document counts refreshed');
+    } else {
+      setFsStatusMsg({ type: 'err', text: 'Could not read Firestore counts right now.' });
+    }
+  };
+
+  const requireGoogleOwnerForFirestore = (): boolean => {
+    if (!isFirebaseOwner) {
+      setFsStatusMsg({
+        type: 'err',
+        text: `Direct Firestore sync requires Google Sign-In with ${OWNER_ADMIN_EMAIL}. Click "Connect Google for Live Firestore Sync" above first.`,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const handleSyncSettingsToFirestore = async () => {
+    if (!requireGoogleOwnerForFirestore()) return;
+    setFsSyncing('settings');
+    setFsStatusMsg(null);
+    try {
+      await savePublicStoreSettings(
+        {
+          cashfreeEnabled: cfSettings.enabled,
+          cashfreeEnv: cfSettings.env,
+          facebookPixelEnabled: pixelSettings.enabled,
+          facebookPixelId: pixelSettings.pixelId,
+        },
+        siteSettingsDraft
+      );
+      await refreshFirestoreCounts();
+      setFsStatusMsg({
+        type: 'ok',
+        text: 'Store settings, Meta Pixel, and Cashfree mode synced to /storeSettings/public.',
+      });
+      showToast('Settings & Pixel synced to Firestore');
+    } catch (err) {
+      setFsStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to sync store settings.',
+      });
+    } finally {
+      setFsSyncing(null);
+    }
+  };
+
+  const handleSyncCategoriesToFirestore = async () => {
+    if (!requireGoogleOwnerForFirestore()) return;
+    setFsSyncing('categories');
+    setFsStatusMsg(null);
+    try {
+      for (const cat of adminCategories) {
+        await upsertFirestoreCategory(cat);
+      }
+      await refreshFirestoreCounts();
+      setFsStatusMsg({
+        type: 'ok',
+        text: `${adminCategories.length} categories synced to /categories.`,
+      });
+      showToast('Categories synced to Firestore');
+    } catch (err) {
+      setFsStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to sync categories.',
+      });
+    } finally {
+      setFsSyncing(null);
+    }
+  };
+
+  const handleSyncOrdersAndChatsToFirestore = async () => {
+    if (!requireGoogleOwnerForFirestore()) return;
+    setFsSyncing('orders');
+    setFsStatusMsg(null);
+    try {
+      for (const ord of nodeOrders) {
+        await syncAdminOrderToFirestore(ord);
+      }
+      for (const msg of chatMsgs) {
+        await syncAdminChatToFirestore(msg);
+      }
+      await refreshFirestoreCounts();
+      setFsStatusMsg({
+        type: 'ok',
+        text: `${nodeOrders.length} orders and ${chatMsgs.length} chat messages synced to Firestore.`,
+      });
+      showToast('Orders & chats synced to Firestore');
+    } catch (err) {
+      setFsStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to sync orders and chats.',
+      });
+    } finally {
+      setFsSyncing(null);
+    }
+  };
+
+  const handleSyncProductsToFirestore = async (onlyFeatured: boolean) => {
+    if (!requireGoogleOwnerForFirestore()) return;
+    const targets = onlyFeatured
+      ? adminProducts.filter((p) => p.onHome || p.isCustom)
+      : adminProducts;
+    if (targets.length === 0) {
+      setFsStatusMsg({ type: 'err', text: 'No matching products to sync.' });
+      return;
+    }
+    setFsSyncing(onlyFeatured ? 'featured' : 'catalog');
+    setFsProgress(`0 / ${targets.length}`);
+    setFsStatusMsg(null);
+    try {
+      const written = await syncProductsBatchToFirestore(targets, (done, total) => {
+        setFsProgress(`${done} / ${total}`);
+      });
+      await refreshFirestoreCounts();
+      setFsStatusMsg({
+        type: 'ok',
+        text: `${written} products synced live to Firestore /products.`,
+      });
+      showToast(`${written} products synced to Firestore`);
+    } catch (err) {
+      setFsStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to sync products.',
+      });
+    } finally {
+      setFsSyncing(null);
+      setFsProgress('');
     }
   };
 
@@ -1400,9 +1634,18 @@ const AdminPageInner: React.FC = () => {
     return counts;
   }, [adminProducts]);
 
+  const mergedChatMsgs = useMemo(() => {
+    const byId = new Map<string, SupportChatMessage>();
+    for (const m of fsChats) byId.set(m.id, m);
+    for (const m of chatMsgs) byId.set(m.id, m);
+    return Array.from(byId.values()).sort(
+      (a, b) => (Date.parse(a.createdAt || '') || 0) - (Date.parse(b.createdAt || '') || 0)
+    );
+  }, [fsChats, chatMsgs]);
+
   const chatPhones = useMemo(() => {
     const map = new Map<string, { phone: string; name: string; lastBody: string; time: string }>();
-    for (const m of chatMsgs) {
+    for (const m of mergedChatMsgs) {
       map.set(m.phone, {
         phone: m.phone,
         name: m.customerName || 'Shopper',
@@ -1411,11 +1654,11 @@ const AdminPageInner: React.FC = () => {
       });
     }
     return Array.from(map.values()).reverse();
-  }, [chatMsgs]);
+  }, [mergedChatMsgs]);
 
   const activeChatThread = useMemo(
-    () => chatMsgs.filter((m) => m.phone === activePhone),
-    [chatMsgs, activePhone]
+    () => mergedChatMsgs.filter((m) => m.phone === activePhone),
+    [mergedChatMsgs, activePhone]
   );
 
   const paidRevenue = useMemo(
@@ -1870,6 +2113,16 @@ const AdminPageInner: React.FC = () => {
             onClick={() => setTab('chat')}
           >
             Customer Chat ({chatPhones.length})
+          </button>
+          <button
+            type="button"
+            className={`hz-pill ${tab === 'database' ? 'is-active' : ''}`}
+            onClick={() => {
+              setTab('database');
+              void refreshFirestoreCounts();
+            }}
+          >
+            Database (Live)
           </button>
           <button
             type="button"
@@ -4027,6 +4280,225 @@ const AdminPageInner: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {/* TAB: FIRESTORE DATABASE (LIVE SYNC) */}
+        {tab === 'database' && (
+          <div className="acc-card">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'flex-start',
+                flexWrap: 'wrap',
+                gap: 12,
+                marginBottom: 18,
+              }}
+            >
+              <div>
+                <h2 className="h4" style={{ margin: 0 }}>
+                  Firebase Firestore Database (Real-Time)
+                </h2>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  Project: <code>{FIREBASE_PROJECT_ID}</code> · Database:{' '}
+                  <code>{FIREBASE_DATABASE_ID}</code>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary"
+                onClick={() => void refreshFirestoreCounts()}
+              >
+                Refresh Counts
+              </button>
+            </div>
+
+            {!isFirebaseOwner ? (
+              <div
+                style={{
+                  background: '#fffbeb',
+                  border: '1px solid #fcd34d',
+                  borderRadius: 10,
+                  padding: 16,
+                  marginBottom: 20,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 12,
+                }}
+              >
+                <div style={{ fontSize: 13, maxWidth: 640 }}>
+                  <strong>Google Sign-In required for live Firestore writes:</strong> You are signed
+                  in with password (<code>{adminEmail || ADMIN_LOGIN_ID}</code>), so changes save to
+                  the Node server. Connect owner Google account (<code>{OWNER_ADMIN_EMAIL}</code>) to
+                  enable direct real-time Firestore sync across all tabs and devices.
+                </div>
+                <button
+                  type="button"
+                  className="hz-btn"
+                  disabled={authSubmitting}
+                  onClick={handleGoogleSignIn}
+                >
+                  {authSubmitting ? 'Connecting…' : 'Connect Google for Live Firestore Sync'}
+                </button>
+              </div>
+            ) : (
+              <div
+                style={{
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  borderRadius: 10,
+                  padding: 14,
+                  marginBottom: 20,
+                  fontSize: 13,
+                  color: '#166534',
+                }}
+              >
+                <strong>Connected Live to Firestore:</strong> Verified owner{' '}
+                <strong>{adminEmail || OWNER_ADMIN_EMAIL}</strong>. All product edits, categories,
+                orders, chat replies, Cashfree mode, Meta Pixel, and website settings sync in real
+                time.
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                gap: 12,
+                marginBottom: 20,
+              }}
+            >
+              <div className="acc-card" style={{ margin: 0, background: '#faf9f4' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.72 }}>
+                  storeSettings/public
+                </div>
+                <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>
+                  {fsCounts ? (fsCounts.hasPublicSettings ? 'Live' : 'Empty') : '—'}
+                </div>
+              </div>
+              <div className="acc-card" style={{ margin: 0, background: '#faf9f4' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.72 }}>categories</div>
+                <div
+                  style={{
+                    fontSize: 20,
+                    fontWeight: 800,
+                    marginTop: 4,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {fsCounts ? fsCounts.categories : '—'}
+                </div>
+              </div>
+              <div className="acc-card" style={{ margin: 0, background: '#faf9f4' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.72 }}>products</div>
+                <div
+                  style={{
+                    fontSize: 20,
+                    fontWeight: 800,
+                    marginTop: 4,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {fsCounts ? fsCounts.products : '—'}
+                </div>
+              </div>
+              <div className="acc-card" style={{ margin: 0, background: '#faf9f4' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.72 }}>adminOrders</div>
+                <div
+                  style={{
+                    fontSize: 20,
+                    fontWeight: 800,
+                    marginTop: 4,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {isFirebaseOwner && fsCounts ? fsCounts.orders : 'Google Auth'}
+                </div>
+              </div>
+              <div className="acc-card" style={{ margin: 0, background: '#faf9f4' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.72 }}>adminChats</div>
+                <div
+                  style={{
+                    fontSize: 20,
+                    fontWeight: 800,
+                    marginTop: 4,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {isFirebaseOwner && fsCounts ? fsCounts.chats : 'Google Auth'}
+                </div>
+              </div>
+            </div>
+
+            {fsStatusMsg && (
+              <div
+                className={`kzx-msg ${fsStatusMsg.type === 'err' ? 'error' : 'info'}`}
+                style={{ marginBottom: 16 }}
+              >
+                {fsStatusMsg.text}
+              </div>
+            )}
+
+            <h3 style={{ fontSize: 15, fontWeight: 800, marginBottom: 10 }}>
+              One-Click Live Sync to Firestore
+            </h3>
+            <p className="muted" style={{ fontSize: 13, marginBottom: 14 }}>
+              No Cashfree secret keys are ever written to Firestore. Only public storefront config,
+              catalog, categories, order summaries, and chat messages are stored in Firestore.
+            </p>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="hz-btn"
+                disabled={Boolean(fsSyncing)}
+                onClick={() => void handleSyncSettingsToFirestore()}
+              >
+                {fsSyncing === 'settings' ? 'Syncing…' : 'Sync Store Settings & Pixel'}
+              </button>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary"
+                disabled={Boolean(fsSyncing)}
+                onClick={() => void handleSyncCategoriesToFirestore()}
+              >
+                {fsSyncing === 'categories'
+                  ? 'Syncing…'
+                  : `Sync Categories (${adminCategories.length})`}
+              </button>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary"
+                disabled={Boolean(fsSyncing)}
+                onClick={() => void handleSyncOrdersAndChatsToFirestore()}
+              >
+                {fsSyncing === 'orders'
+                  ? 'Syncing…'
+                  : `Sync Orders (${nodeOrders.length}) & Chats (${chatMsgs.length})`}
+              </button>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary"
+                disabled={Boolean(fsSyncing)}
+                onClick={() => void handleSyncProductsToFirestore(true)}
+              >
+                {fsSyncing === 'featured'
+                  ? `Syncing ${fsProgress}…`
+                  : 'Sync Featured Products (Home)'}
+              </button>
+              <button
+                type="button"
+                className="hz-btn hz-btn--secondary"
+                disabled={Boolean(fsSyncing)}
+                onClick={() => void handleSyncProductsToFirestore(false)}
+              >
+                {fsSyncing === 'catalog'
+                  ? `Syncing ${fsProgress}…`
+                  : `Sync Full Catalog (${adminProducts.length} Products)`}
+              </button>
+            </div>
           </div>
         )}
 

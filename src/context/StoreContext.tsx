@@ -33,6 +33,7 @@ import {
   auth,
   getFirebaseUserEmail,
   isVerifiedOwnerUser,
+  subscribeFirestoreCategories,
   subscribeFirestoreProducts,
   subscribeOwnerAuth,
   subscribePublicStoreSettings,
@@ -414,6 +415,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         categoryLabel: ov.categoryLabel,
         price: ov.price,
         mrp: ov.mrp,
+        ...(typeof ov.stockQty === 'number' ? { stockQty: ov.stockQty } : {}),
+        ...(typeof ov.inStock === 'boolean' ? { inStock: ov.inStock } : {}),
+        ...(typeof ov.sku === 'string' ? { sku: ov.sku } : {}),
+        ...(Array.isArray(ov.sizes) && ov.sizes.length > 0 ? { sizes: ov.sizes } : {}),
+        ...(ov.description
+          ? { descriptionBlocks: ov.description.split(/\n+/).filter(Boolean).map((t) => ({ type: 'p' as const, text: t })) }
+          : {}),
         images: ov.images,
         rating: 4.9,
         reviewCount: 18,
@@ -435,6 +443,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           categoryLabel: ov.categoryLabel || p.categoryLabel,
           price: ov.price > 0 ? ov.price : p.price,
           mrp: ov.mrp > 0 ? ov.mrp : p.mrp,
+          ...(typeof ov.stockQty === 'number' ? { stockQty: ov.stockQty } : {}),
+          ...(typeof ov.inStock === 'boolean' ? { inStock: ov.inStock } : {}),
+          ...(typeof ov.sku === 'string' ? { sku: ov.sku } : {}),
+          ...(Array.isArray(ov.sizes) && ov.sizes.length > 0 ? { sizes: ov.sizes } : {}),
+          ...(ov.description
+            ? { descriptionBlocks: ov.description.split(/\n+/).filter(Boolean).map((t) => ({ type: 'p' as const, text: t })) }
+            : {}),
           images: ov.images.length > 0 ? ov.images : p.images,
           onHome: ov.onHome,
           hidden: ov.hidden,
@@ -605,14 +620,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const resolvedPixelEnabled = fsSettings.facebookPixelId
           ? fsSettings.facebookPixelEnabled
           : prev.facebookPixelEnabled;
+        const nextSiteSettings: SiteSettings = {
+          ...DEFAULT_SITE_SETTINGS,
+          ...(prev.siteSettings || {}),
+          ...(fsSettings.storeName !== undefined ? { storeName: fsSettings.storeName } : {}),
+          ...(fsSettings.tagline !== undefined ? { tagline: fsSettings.tagline } : {}),
+          ...(fsSettings.announcementText !== undefined ? { announcementText: fsSettings.announcementText } : {}),
+          ...(fsSettings.offerHeadline !== undefined ? { offerHeadline: fsSettings.offerHeadline } : {}),
+          ...(fsSettings.supportEmail !== undefined ? { supportEmail: fsSettings.supportEmail } : {}),
+          ...(fsSettings.supportPhone !== undefined ? { supportPhone: fsSettings.supportPhone } : {}),
+          ...(fsSettings.shippingNote !== undefined ? { shippingNote: fsSettings.shippingNote } : {}),
+          ...(fsSettings.footerCopyright !== undefined ? { footerCopyright: fsSettings.footerCopyright } : {}),
+        };
         return {
           ...prev,
           cashfreeEnabled: fsSettings.cashfreeEnabled,
           cashfreeEnv: fsSettings.cashfreeEnv,
           facebookPixelEnabled: resolvedPixelEnabled,
           facebookPixelId: resolvedPixelEnabled ? resolvedPixelId : '',
+          siteSettings: nextSiteSettings,
         };
       });
+    });
+
+    const unsubCategories = subscribeFirestoreCategories((fsCats) => {
+      if (hostingerBackendRef.current || fsCats.length === 0) return;
+      applyServerCategories(fsCats.filter((c) => !c.hidden));
     });
 
     const unsubProducts = subscribeFirestoreProducts((items) => {
@@ -624,9 +657,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       unsubAuth();
       unsubSettings();
+      unsubCategories();
       unsubProducts();
     };
-  }, [setAdminSession, reconcileProducts]);
+  }, [setAdminSession, reconcileProducts, applyServerCategories]);
 
   const upsertOrder = useCallback((incoming: Order) => {
     setOrders((prev) => {

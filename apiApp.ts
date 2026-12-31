@@ -160,11 +160,12 @@ const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
 const RUNTIME_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const ENC_KEY = crypto.createHash('sha256').update(RUNTIME_SECRET).digest();
-const DEFAULT_OWNER_EMAIL = 'kidezoneadmin';
+const DEFAULT_OWNER_EMAIL = 'kidezonewestyle1@gmail.com';
+const DEFAULT_ADMIN_LOGIN_ID = 'kidezoneadmin';
 const ENV_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-const OWNER_ADMIN_EMAIL = ENV_ADMIN_EMAIL || DEFAULT_OWNER_EMAIL;
+const OWNER_ADMIN_EMAIL = DEFAULT_OWNER_EMAIL;
 const ALLOWED_OWNER_EMAILS = Array.from(
-  new Set([DEFAULT_OWNER_EMAIL, ENV_ADMIN_EMAIL].filter(Boolean))
+  new Set([DEFAULT_OWNER_EMAIL, DEFAULT_ADMIN_LOGIN_ID, ENV_ADMIN_EMAIL].filter(Boolean))
 );
 
 const firebaseConfigCandidates = [
@@ -2889,7 +2890,7 @@ export function createApiApp(): express.Express {
 
   // Website Settings Admin APIs
   app.get('/api/admin/site-settings', requireAdmin, (_req, res) => {
-    res.json(getEffectiveSiteSettings());
+    res.json({ siteSettings: getEffectiveSiteSettings() });
   });
 
   app.put('/api/admin/site-settings', requireAdmin, (req, res) => {
@@ -2924,7 +2925,7 @@ export function createApiApp(): express.Express {
     store.siteSettings = next;
     saveStore(store);
     broadcastGatewayUpdate();
-    res.json(next);
+    res.json({ siteSettings: next });
   });
 
   const VALID_CATEGORY_THEMES = new Set(['yellow', 'teal', 'blush', 'coral']);

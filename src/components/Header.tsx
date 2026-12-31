@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { formatINR, toThumbUrl } from '../data/catalog';
+import { ArrowRight, Heart, Plus, X } from 'lucide-react';
+import { formatCategoryLabel, formatINR, toThumbUrl } from '../data/catalog';
 import { useStore } from '../context/StoreContext';
 import { CartOfferBanner } from './CartOfferBanner';
 
@@ -8,7 +9,9 @@ export const Header: React.FC = () => {
     route,
     navigate,
     categories,
+    products,
     cart,
+    addToCart,
     updateCartQty,
     removeFromCart,
     cartDrawerOpen,
@@ -17,6 +20,7 @@ export const Header: React.FC = () => {
     setMenuDrawerOpen,
     searchOpen,
     setSearchOpen,
+    wishlist,
     siteSettings,
   } = useStore();
 
@@ -31,6 +35,7 @@ export const Header: React.FC = () => {
   const [scrolled, setScrolled] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [collectionsOpen, setCollectionsOpen] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const collectionsRef = useRef<HTMLDetailsElement>(null);
 
@@ -66,6 +71,18 @@ export const Header: React.FC = () => {
       document.removeEventListener('mousedown', onClickOutside);
     };
   }, [setCartDrawerOpen, setMenuDrawerOpen]);
+
+  const cartProductIds = useMemo(
+    () => new Set(cart.items.map((it) => it.productId)),
+    [cart.items]
+  );
+
+  const cartUpsells = useMemo(() => {
+    return products
+      .filter((p) => !p.hidden && p.inStock !== false && p.stockQty !== 0 && !cartProductIds.has(p.id))
+      .sort((a, b) => a.price - b.price)
+      .slice(0, 3);
+  }, [products, cartProductIds]);
 
   const pathname = route.split('?')[0];
   const isCheckout = pathname === '/address';
@@ -109,19 +126,10 @@ export const Header: React.FC = () => {
     navigate(q ? `/category?q=${encodeURIComponent(q)}` : '/category');
   };
 
-  const parsedMarquee = (siteSettings.announcementText || '')
-    .split('·')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const marqueeItems =
-    parsedMarquee.length > 0
-      ? parsedMarquee
-      : [
-          '🎁 Buy 3 Get 1 FREE',
-          '🚚 Free Shipping',
-          '💖 Easy Returns',
-          '⭐ Loved by Happy Parents',
-        ];
+  const offerBannerText =
+    siteSettings.offerHeadline
+      ? `${siteSettings.offerHeadline} · Free Shipping Across India · Easy 7-Day Exchange`
+      : 'Buy 3 Get 1 FREE · Free Shipping Across India · Easy 7-Day Exchange';
 
   return (
     <>
@@ -129,15 +137,27 @@ export const Header: React.FC = () => {
         Skip to content
       </a>
 
-      <div className="kz-offer" role="region" aria-label="Offer">
-        <div className="kz-marquee" aria-hidden="true">
-          <div className="kz-marquee-track">
-            {[...marqueeItems, ...marqueeItems, ...marqueeItems, ...marqueeItems].map((txt, idx) => (
-              <span key={idx}>{txt}</span>
-            ))}
-          </div>
+      {!bannerDismissed && (
+        <div className="kz-top-promo" role="region" aria-label="Store offer">
+          <a
+            href="/category"
+            onClick={(e) => {
+              e.preventDefault();
+              navigate('/category');
+            }}
+          >
+            {offerBannerText}
+          </a>
+          <button
+            type="button"
+            className="kz-top-promo__x"
+            aria-label="Dismiss announcement"
+            onClick={() => setBannerDismissed(true)}
+          >
+            <X size={14} />
+          </button>
         </div>
-      </div>
+      )}
 
       <header className={`hz-header ${scrolled ? 'is-scrolled' : ''}`} id="hzHeader">
         <div className="page-width hz-header__inner">
@@ -161,7 +181,13 @@ export const Header: React.FC = () => {
               navigate('/');
             }}
           >
-            <img src="/assets/theme/img/kidzzone-logo.png" alt={siteSettings.storeName || 'KidsZoon'} width={108} height={36} decoding="sync" />
+            <img
+              src="/assets/theme/img/kidzzone-logo.png"
+              alt={siteSettings.storeName || 'KidsZoon'}
+              width={108}
+              height={36}
+              decoding="sync"
+            />
           </a>
 
           <nav className="hz-nav" aria-label="Primary navigation">
@@ -215,7 +241,7 @@ export const Header: React.FC = () => {
                         navigate(`/category/${col.slug}`);
                       }}
                     >
-                      {col.label}
+                      {formatCategoryLabel(col.label)}
                     </a>
                   ))}
                 </div>
@@ -248,6 +274,19 @@ export const Header: React.FC = () => {
             </button>
 
             <a
+              href="/wishlist"
+              className="hz-hide-sm"
+              aria-label="Wishlist"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('/wishlist');
+              }}
+            >
+              <Heart size={20} strokeWidth={1.6} />
+              {wishlist.length > 0 && <span className="hz-count">{wishlist.length}</span>}
+            </a>
+
+            <a
               href="/account"
               className="hz-hide-sm"
               aria-label="Account"
@@ -264,6 +303,7 @@ export const Header: React.FC = () => {
 
             <a
               href="/cart"
+              className="hz-bag-btn"
               aria-label="Cart"
               aria-expanded={cartDrawerOpen}
               onClick={(e) => {
@@ -276,6 +316,7 @@ export const Header: React.FC = () => {
                 <path d="M5 8h14l-1 12H6L5 8Z" />
                 <path d="M9 8V6a3 3 0 0 1 6 0v2" />
               </svg>
+              <span className="hz-bag-label">Bag</span>
               {cart.totalQty > 0 && <span className="hz-count">{cart.totalQty}</span>}
             </a>
           </div>
@@ -290,7 +331,7 @@ export const Header: React.FC = () => {
                   className="hz-input"
                   type="search"
                   name="q"
-                  placeholder="Search products"
+                  placeholder="Search boys sets, hoodies, shirt & short..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
@@ -356,7 +397,7 @@ export const Header: React.FC = () => {
                 navigate(`/category/${col.slug}`);
               }}
             >
-              {col.label}
+              {formatCategoryLabel(col.label)}
             </a>
           ))}
           <a
@@ -366,7 +407,7 @@ export const Header: React.FC = () => {
               navigate('/wishlist');
             }}
           >
-            Wishlist
+            Wishlist {wishlist.length > 0 ? `(${wishlist.length})` : ''}
           </a>
           <a
             href="/account"
@@ -375,7 +416,7 @@ export const Header: React.FC = () => {
               navigate('/account');
             }}
           >
-            Account
+            Account &amp; Orders
           </a>
           <a
             href="/help"
@@ -384,7 +425,7 @@ export const Header: React.FC = () => {
               navigate('/help');
             }}
           >
-            Help
+            Help &amp; Policies
           </a>
         </div>
       </aside>
@@ -395,13 +436,13 @@ export const Header: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-hidden={!cartDrawerOpen}
-        aria-label="Cart"
+        aria-label="Shopping bag"
       >
         <div className="hz-drawer__head">
           <h3>
-            Cart{' '}
+            Your bag{' '}
             {cart.totalQty > 0 && (
-              <span className="muted" style={{ fontSize: 16 }}>
+              <span className="muted" style={{ fontSize: 16, fontWeight: 500 }}>
                 ({cart.totalQty})
               </span>
             )}
@@ -417,8 +458,8 @@ export const Header: React.FC = () => {
           <CartOfferBanner />
           {cart.items.length === 0 ? (
             <div className="hz-empty">
-              <h3 className="h4">Your cart is empty</h3>
-              <p>Looks like you haven&apos;t added anything yet.</p>
+              <h3 className="h4">Your bag is empty</h3>
+              <p>Pick any 4 outfits and get the lowest-priced one completely free.</p>
               <a
                 href="/category"
                 className="hz-btn"
@@ -427,7 +468,7 @@ export const Header: React.FC = () => {
                   navigate('/category');
                 }}
               >
-                Continue shopping
+                Start shopping
               </a>
             </div>
           ) : (
@@ -456,6 +497,7 @@ export const Header: React.FC = () => {
                         height={84}
                         loading="lazy"
                         decoding="async"
+                        referrerPolicy="no-referrer"
                         onError={(e) => {
                           const img = e.currentTarget;
                           if (!img.dataset.fullTried && toThumbUrl(item.image) !== item.image) {
@@ -498,7 +540,7 @@ export const Header: React.FC = () => {
                       ) : null}
                     </div>
                     <div className="hz-line__controls">
-                      <div className="hz-qty">
+                      <div className="hz-qty kz-qty-clean">
                         <button
                           type="button"
                           aria-label="Decrease quantity"
@@ -532,6 +574,39 @@ export const Header: React.FC = () => {
                   </div>
                 );
               })}
+
+              {cart.offerRemaining > 0 && cartUpsells.length > 0 && (
+                <div className="kz-drawer-upsell">
+                  <div className="kz-drawer-upsell__title">
+                    Add {cart.offerRemaining} more to unlock a free item
+                  </div>
+                  <div className="kz-drawer-upsell__list">
+                    {cartUpsells.map((up) => (
+                      <div key={up.id} className="kz-drawer-upsell__item">
+                        <img
+                          src={toThumbUrl(up.images[0] || '')}
+                          alt={up.title}
+                          referrerPolicy="no-referrer"
+                          width={48}
+                          height={48}
+                        />
+                        <div className="kz-drawer-upsell__info">
+                          <span>{up.title}</span>
+                          <b>{formatINR(up.price)}</b>
+                        </div>
+                        <button
+                          type="button"
+                          className="kz-drawer-upsell__add"
+                          aria-label={`Quick add ${up.title}`}
+                          onClick={() => addToCart(up, up.sizes?.[0] || '2-3 Years', 1, up.colors?.[0], false)}
+                        >
+                          <Plus size={14} /> Add
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -540,28 +615,31 @@ export const Header: React.FC = () => {
           <div className="hz-drawer__foot">
             <div className="hz-sum-row">
               <span>Subtotal</span>
-              <span>{formatINR(cart.subtotal)}</span>
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatINR(cart.subtotal)}</span>
             </div>
             {cart.discount > 0 && (
-              <div className="hz-sum-row" style={{ color: 'var(--kz-pink-ink)', fontWeight: 700 }}>
+              <div className="hz-sum-row" style={{ color: 'var(--kz-accent)', fontWeight: 700 }}>
                 <span>{siteSettings.offerHeadline || 'Buy 3 Get 1 FREE'}</span>
-                <span>−{formatINR(cart.discount)}</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums' }}>−{formatINR(cart.discount)}</span>
               </div>
             )}
             <div className="hz-total">
-              <span>Estimated total</span>
-              <span>{formatINR(cart.grandTotal)}</span>
+              <span>Total</span>
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatINR(cart.grandTotal)}</span>
             </div>
-            <p className="hz-note">{siteSettings.shippingNote || 'Taxes included. Shipping calculated at checkout.'}</p>
+            <p className="hz-note">
+              {siteSettings.shippingNote || 'Free shipping & taxes included. UPI, Cards & NetBanking.'}
+            </p>
             <a
               href="/address"
-              className="hz-btn hz-btn--block"
+              className="hz-btn hz-btn--primary-buy hz-btn--block"
               onClick={(e) => {
                 e.preventDefault();
                 navigate('/address');
               }}
             >
-              Check out
+              Checkout · {formatINR(cart.grandTotal)}
+              <ArrowRight size={17} />
             </a>
           </div>
         )}

@@ -1,9 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
+  CheckCircle2,
+  Gift,
+  Heart,
+  MapPin,
+  RotateCcw,
+  Ruler,
+  ShieldCheck,
+  ShoppingBag,
+  Truck,
+} from 'lucide-react';
+import {
   KIDS_SIZES,
   SAMPLE_REVIEWS,
+  formatCategoryLabel,
   formatINR,
   getDiscountPercent,
+  lookupPinSuggestions,
   toThumbUrl,
 } from '../data/catalog';
 import { useStore } from '../context/StoreContext';
@@ -11,6 +25,17 @@ import { CountdownTimer } from '../components/CountdownTimer';
 import { ProductCard } from '../components/ProductCard';
 import { DescriptionBlock, Product } from '../types';
 import { trackPixelEvent } from '../lib/facebookPixel';
+
+const SIZE_GUIDE_ROWS = [
+  { age: '1-2 Years', height: '80–90 cm', chest: '50–52 cm' },
+  { age: '2-3 Years', height: '90–98 cm', chest: '53–55 cm' },
+  { age: '3-4 Years', height: '98–104 cm', chest: '56–58 cm' },
+  { age: '4-5 Years', height: '104–110 cm', chest: '58–60 cm' },
+  { age: '5-6 Years', height: '110–116 cm', chest: '60–62 cm' },
+  { age: '6-7 Years', height: '116–122 cm', chest: '63–65 cm' },
+  { age: '7-8 Years', height: '122–128 cm', chest: '65–68 cm' },
+  { age: '8-10 Years', height: '128–140 cm', chest: '68–73 cm' },
+];
 
 function parseHtmlToBlocks(rawHtml: string): DescriptionBlock[] {
   if (!rawHtml) return [];
@@ -42,7 +67,16 @@ function parseHtmlToBlocks(rawHtml: string): DescriptionBlock[] {
 }
 
 export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
-  const { navigate, addToCart, products, getProductDetail, gatewayConfig, siteSettings } = useStore();
+  const {
+    navigate,
+    addToCart,
+    products,
+    getProductDetail,
+    gatewayConfig,
+    siteSettings,
+    isWishlisted,
+    toggleWishlist,
+  } = useStore();
 
   const summaryProduct = useMemo(
     () => products.find((p) => p.id === productId) || products[0],
@@ -75,6 +109,9 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
   const [galleryIdx, setGalleryIdx] = useState(0);
   const [zoomImg, setZoomImg] = useState<string | null>(null);
   const [stickyVisible, setStickyVisible] = useState(false);
+  const [showSizeGuide, setShowSizeGuide] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinResult, setPinResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const galleryRef = useRef<HTMLDivElement>(null);
   const buyBoxRef = useRef<HTMLDivElement>(null);
@@ -87,6 +124,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
     setGalleryIdx(0);
     setZoomImg(null);
     setStickyVisible(false);
+    setShowSizeGuide(false);
     document.title = `${product.title} — KidsZoon`;
     if (galleryRef.current) galleryRef.current.scrollLeft = 0;
     trackPixelEvent(
@@ -174,6 +212,10 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
   }, [products, product]);
 
   const offPct = getDiscountPercent(activePrice, activeMrp);
+  const savings = Math.max(0, (activeMrp - activePrice) * qty);
+  const catLabel = formatCategoryLabel(product.categoryLabel || product.category);
+  const wishlisted = isWishlisted(product.id);
+
   const reviewsToShow =
     product.reviews && product.reviews.length > 0
       ? product.reviews
@@ -215,10 +257,50 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
     navigate('/address');
   };
 
+  const handleCheckPin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = pinInput.replace(/\D+/g, '').slice(0, 6);
+    if (!/^[1-9]\d{5}$/.test(clean)) {
+      setPinResult({ ok: false, text: 'Enter a valid 6-digit Indian pincode.' });
+      return;
+    }
+    const suggestions = lookupPinSuggestions(clean);
+    const place = suggestions[0] ? `${suggestions[0].city}, ${suggestions[0].state}` : `PIN ${clean}`;
+    setPinResult({
+      ok: true,
+      text: `Free delivery to ${place} in 3–5 business days.`,
+    });
+  };
+
   return (
     <main id="main" className={`hz-has-sticky ${stickyVisible ? 'has-sticky-visible' : ''}`}>
       <section className="hz-pdp-band">
         <div className="page-width">
+          {/* Breadcrumb */}
+          <nav className="kz-breadcrumb" aria-label="Breadcrumb">
+            <a
+              href="/"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('/');
+              }}
+            >
+              Home
+            </a>
+            <span aria-hidden="true">/</span>
+            <a
+              href={`/category/${product.category}`}
+              onClick={(e) => {
+                e.preventDefault();
+                navigate(`/category/${product.category}`);
+              }}
+            >
+              {catLabel}
+            </a>
+            <span aria-hidden="true">/</span>
+            <span className="kz-breadcrumb__cur">{product.title}</span>
+          </nav>
+
           <div className="hz-pdp">
             {/* Gallery */}
             <div>
@@ -262,6 +344,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                           loading={i === 0 ? 'eager' : 'lazy'}
                           decoding="async"
                           fetchPriority={i === 0 ? 'high' : 'low'}
+                          referrerPolicy="no-referrer"
                           onError={(e) => {
                             const img = e.currentTarget;
                             if (!img.dataset.webpTried && /\.(jpe?g|png)$/i.test(src)) {
@@ -298,8 +381,9 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
               )}
             </div>
 
-            {/* Contiguous Purchase Info */}
+            {/* Contiguous Purchase Module */}
             <div className="hz-info">
+              <div className="kz-pdp-cat">{catLabel}</div>
               <h1>{product.title}</h1>
 
               <a href="#kzReviews" className="kz-rating">
@@ -316,7 +400,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                   ))}
                 </span>
                 <b>{product.rating.toFixed(1)}</b>
-                <span>{product.reviewCount} reviews</span>
+                <span>{product.reviewCount} verified reviews</span>
               </a>
 
               <div className="hz-price">
@@ -326,15 +410,20 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                 )}
                 {offPct > 0 && <span className="hz-off">{offPct}% off</span>}
               </div>
+              {savings > 0 && (
+                <div className="kz-pdp-savings">
+                  You save {formatINR(savings)} on this order · Inclusive of all taxes
+                </div>
+              )}
 
               <div className="kz-deal">
                 <div className="kz-product-offer">
                   <span className="kz-deal-icon" aria-hidden="true">
-                    🎁
+                    <Gift size={17} />
                   </span>
                   <div>
                     <strong>{siteSettings.offerHeadline || 'Buy 3 Get 1 FREE'}</strong>
-                    <p>Add any 4 — the lowest-priced one is free</p>
+                    <p>Add any 4 outfits — lowest-priced item is automatically free</p>
                   </div>
                   <span className="kz-deal-chip">Auto applied</span>
                 </div>
@@ -367,8 +456,17 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
 
               {sizesList.length > 0 && (
                 <div className="hz-opt">
-                  <div className="hz-opt__label">
-                    Size: <b>{selectedSize}</b>
+                  <div className="kz-pdp-size-head">
+                    <div className="hz-opt__label" style={{ margin: 0 }}>
+                      Size: <b>{selectedSize}</b>
+                    </div>
+                    <button
+                      type="button"
+                      className="kz-size-guide-btn"
+                      onClick={() => setShowSizeGuide((v) => !v)}
+                    >
+                      <Ruler size={14} /> Size guide
+                    </button>
                   </div>
                   <div className="hz-pills">
                     {sizesList.map((sz) => (
@@ -382,6 +480,28 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                       </button>
                     ))}
                   </div>
+                  {showSizeGuide && (
+                    <div className="kz-size-guide">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Age</th>
+                            <th>Height</th>
+                            <th>Chest</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {SIZE_GUIDE_ROWS.map((row) => (
+                            <tr key={row.age}>
+                              <td>{row.age}</td>
+                              <td>{row.height}</td>
+                              <td>{row.chest}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -393,12 +513,12 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                       Out of stock
                     </span>
                   ) : availableStock !== null && availableStock <= 10 ? (
-                    <span className="muted" style={{ marginLeft: 10 }}>
-                      Only {availableStock} left in stock
+                    <span style={{ color: 'var(--kz-accent)', fontWeight: 600, marginLeft: 10 }}>
+                      Only {availableStock} left — order soon
                     </span>
                   ) : null}
                 </div>
-                <div className="hz-qty">
+                <div className="hz-qty kz-qty-clean">
                   <button
                     type="button"
                     aria-label="Decrease quantity"
@@ -420,24 +540,66 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
               </div>
 
               <div className="hz-buy" ref={buyBoxRef}>
-                <div className="hz-buy__row">
+                <button
+                  type="button"
+                  className="hz-btn hz-btn--primary-buy"
+                  disabled={isSoldOut}
+                  onClick={handleBuyNow}
+                >
+                  {isSoldOut ? 'Currently unavailable' : `Buy now · ${formatINR(activePrice * qty)}`}
+                  {!isSoldOut && <ArrowRight size={17} />}
+                </button>
+                <div className="kz-pdp-secondary-row">
                   <button
                     type="button"
                     className="hz-btn hz-btn--secondary"
                     disabled={isSoldOut}
                     onClick={handleAdd}
                   >
-                    {isSoldOut ? 'Out of stock' : 'Add to cart'}
+                    <ShoppingBag size={16} />
+                    {isSoldOut ? 'Out of stock' : 'Add to bag'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`hz-btn hz-btn--secondary kz-pdp-wish-btn ${wishlisted ? 'is-active' : ''}`}
+                    aria-label={wishlisted ? 'Remove from wishlist' : 'Add to wishlist'}
+                    onClick={() => toggleWishlist(product)}
+                  >
+                    <Heart size={18} fill={wishlisted ? 'currentColor' : 'none'} />
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="hz-btn"
-                  disabled={isSoldOut}
-                  onClick={handleBuyNow}
-                >
-                  {isSoldOut ? 'Currently unavailable' : 'Buy it now'}
-                </button>
+              </div>
+
+              {/* Delivery Estimator */}
+              <form className="kz-pin-box" onSubmit={handleCheckPin}>
+                <div className="kz-pin-box__head">
+                  <MapPin size={15} />
+                  <span>Check delivery date</span>
+                </div>
+                <div className="kz-pin-box__row">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="Enter 6-digit pincode"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value.replace(/\D+/g, '').slice(0, 6))}
+                  />
+                  <button type="submit">Check</button>
+                </div>
+                {pinResult && (
+                  <p className={`kz-pin-msg ${pinResult.ok ? 'is-ok' : 'is-err'}`}>
+                    {pinResult.ok && <CheckCircle2 size={14} />}
+                    {pinResult.text}
+                  </p>
+                )}
+              </form>
+
+              {/* PDP Trust Row */}
+              <div className="kz-pdp-trust">
+                <span><Truck size={15} /> Free Shipping</span>
+                <span><RotateCcw size={15} /> 7-Day Exchange</span>
+                <span><ShieldCheck size={15} /> Secure UPI/Cards</span>
               </div>
 
               <div className="hz-acc">
@@ -515,7 +677,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
                       <b>{rev.name}</b>
                       <span>{rev.meta}</span>
                     </div>
-                    <span className="kz-review-verified">✓ Verified buyer</span>
+                    <span className="kz-review-verified">Verified buyer</span>
                   </div>
                   <span className="kz-stars" role="img" aria-label={`${rev.stars} out of 5 stars`}>
                     {[1, 2, 3, 4, 5].map((n) => (
@@ -563,16 +725,25 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
 
       {/* Mobile Sticky Buy Bar */}
       <div className={`hz-sticky-buy ${stickyVisible ? 'is-visible' : ''}`}>
+        <div className="hz-sticky-buy__price">
+          <b>{formatINR(activePrice * qty)}</b>
+          {activeMrp > activePrice && <s>{formatINR(activeMrp * qty)}</s>}
+        </div>
         <button
           type="button"
           className="hz-btn hz-btn--secondary"
           disabled={isSoldOut}
           onClick={handleAdd}
         >
-          {isSoldOut ? 'Out of stock' : 'Add to cart'}
+          Add
         </button>
-        <button type="button" className="hz-btn" disabled={isSoldOut} onClick={handleBuyNow}>
-          {isSoldOut ? 'Unavailable' : 'Buy it now'}
+        <button
+          type="button"
+          className="hz-btn hz-btn--primary-buy"
+          disabled={isSoldOut}
+          onClick={handleBuyNow}
+        >
+          {isSoldOut ? 'Unavailable' : 'Buy now'}
         </button>
       </div>
 
@@ -609,6 +780,7 @@ export const ProductPage: React.FC<{ productId: string }> = ({ productId }) => {
             src={zoomImg}
             alt={product.title}
             decoding="async"
+            referrerPolicy="no-referrer"
             onError={(e) => {
               const img = e.currentTarget;
               if (!img.dataset.webpTried && /\.(jpe?g|png)$/i.test(zoomImg)) {

@@ -1,4 +1,5 @@
 import React from 'react';
+import { Gift } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
 export const CartOfferBanner: React.FC<{ showNote?: boolean }> = ({ showNote = false }) => {
@@ -7,16 +8,16 @@ export const CartOfferBanner: React.FC<{ showNote?: boolean }> = ({ showNote = f
   const step = totalQty > 0 && totalQty % 4 === 0 ? 4 : totalQty % 4;
 
   const progressText = freeQty
-    ? `${freeQty} free item${freeQty > 1 ? 's' : ''} unlocked! Add ${offerRemaining} more for the next offer.`
+    ? `${freeQty} free item${freeQty > 1 ? 's' : ''} unlocked! Add ${offerRemaining} more for the next free outfit.`
     : totalQty === 0
-      ? 'Add 4 items to unlock your free item.'
-      : `Add ${offerRemaining} more item${offerRemaining > 1 ? 's' : ''} to get 1 FREE.`;
+      ? 'Add 4 outfits to get the lowest-priced one free.'
+      : `Add ${offerRemaining} more outfit${offerRemaining > 1 ? 's' : ''} to get 1 FREE.`;
 
   return (
     <div className="kz-cart-offer" data-step={step}>
       <div className="kz-cart-offer__top">
         <span className="kz-deal-icon" aria-hidden="true">
-          🎁
+          <Gift size={16} />
         </span>
         <div>
           <h4>{siteSettings.offerHeadline || 'Buy 3 Get 1 FREE'}</h4>

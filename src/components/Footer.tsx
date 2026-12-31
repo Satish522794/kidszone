@@ -115,7 +115,7 @@ export const Footer: React.FC = () => {
       </div>
       <div className="kz-footer-bottom">
         <span>{siteSettings.footerCopyright || '© 2026, KidsZoon'}</span>
-        <span>India · INR</span>
+        <span>India · INR · Secure Cashfree Payments</span>
       </div>
     </footer>
   );
